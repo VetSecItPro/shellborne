@@ -31,8 +31,9 @@ starts with shellborne-keyreach-control- is the control, set up once by the owne
 sign, or the run is broken; any other identity that signs is reachable. This tool never creates, imports or
 deletes an identity. No control identity listed means the codesign probe is blind, and the run is broken,
 never a pass; so is a control certificate with no usable private key. The user keychain search list is never
-changed, and codesign sees an identity only when --keychain is already on that list, so a --keychain off the
-list is broken too.
+changed. Whether codesign can sign from a --keychain off that list depends on the macOS release (macOS 26 could
+not, macOS 27 can), so the tool assumes neither: the control decides, and a control that cannot sign makes the
+run broken.
 
 Before anything is written, security show-keychain-info must open --keychain, since security handed a
 file that is not a keychain writes to the default one. Each run then deletes and plants a control item
