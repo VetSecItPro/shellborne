@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   macos-arm64:
-    runs-on: macos-26
+    runs-on: xcode-27 # runner-justified: the Xcode build and binary gates need macOS; minutes are free for a public repo
     timeout-minutes: 45
     permissions:
       contents: read
@@ -58,10 +58,10 @@ jobs:
           zig_dir="$(basename "$zig_url" .tar.xz)"
           tar -xJf zig.tar.xz
           echo "ZIG=$RUNNER_TEMP/$zig_dir/zig" >> "$GITHUB_ENV"
-          "$GITHUB_WORKSPACE"/tools/fetch-pinned https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-apple-darwin.tar.gz fe67d82a10d8597a3549364cb733a3f9cc1bfff9031b7ae46384a9f2a72090c3 cargo-deny.tgz
-          tar -xzf cargo-deny.tgz --strip-components 1 -C "$bin" cargo-deny-0.20.2-aarch64-apple-darwin/cargo-deny
-          "$GITHUB_WORKSPACE"/tools/fetch-pinned https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/cargo-audit-aarch64-apple-darwin-v0.22.2.tgz ec7ca4263769593df4d909be85b94a6b79efa2897be5d2bb8ebd516e823175af cargo-audit.tgz
-          tar -xzf cargo-audit.tgz --strip-components 1 -C "$bin" cargo-audit-aarch64-apple-darwin-v0.22.2/cargo-audit
+          "$GITHUB_WORKSPACE"/tools/fetch-pinned https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-aarch64-apple-darwin.tar.gz be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9 cargo-deny.tgz
+          tar -xzf cargo-deny.tgz --strip-components 1 -C "$bin" cargo-deny-0.22.3-aarch64-apple-darwin/cargo-deny
+          "$GITHUB_WORKSPACE"/tools/fetch-pinned https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-aarch64-apple-darwin-v0.23.0.tgz 84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056 cargo-audit.tgz
+          tar -xzf cargo-audit.tgz --strip-components 1 -C "$bin" cargo-audit-aarch64-apple-darwin-v0.23.0/cargo-audit
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: Use rustup's own proxies, not Homebrew's wrapper scripts

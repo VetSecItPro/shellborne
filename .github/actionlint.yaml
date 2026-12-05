@@ -1,0 +1,7 @@
+# Runner labels actionlint 1.7.12 does not know yet. xcode-27 is GitHub's hosted Xcode 27
+# image (generally available since 2026-10-15); it is listed here only because the pinned
+# actionlint predates it, and comes out when a pinned actionlint knows the label.
+# Plan-Step: P0.12.7
+self-hosted-runner:
+  labels:
+    - xcode-27
