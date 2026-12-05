@@ -109,6 +109,8 @@ def sbtest_key_command(vm, admin_key="~/.ssh/shellborne_vm_ed25519", key="~/.ssh
     restricted (no pty, no forwarding)."""
     name, admin, user = vm["name"], vm["guest_admin"], vm["guest_user"]
     remote = (f"sudo dseditgroup -o edit -a {user} -t user com.apple.access_ssh && "
+              f"sudo install -d -m 750 -o {user} -g staff /Users/{user} && "
+              f"sudo chown {user}:staff /Users/{user} && sudo chmod 750 /Users/{user} && "
               f"sudo install -d -m 700 -o {user} -g staff /Users/{user}/.ssh && "
               f"{{ printf 'restrict '; cat /tmp/{user}-key.pub; }} | sudo tee /Users/{user}/.ssh/authorized_keys "
               f">/dev/null && sudo chown {user}:staff /Users/{user}/.ssh/authorized_keys && "
@@ -262,6 +264,21 @@ class Verify:
                       f"authorized_keys: {sbtest_key_command(vm, key=key)}")
             return
         self.whoami(user, key, 0, None)
+        self.base(user, key)
+
+    def base(self, user, key):
+        """vm-run makes each run folder under guest_base as the test account, so the account must own it and be
+        able to write there. sysadminctl makes no home, and a home made by sudo is root's."""
+        base = self.vm["guest_base"]
+        q = shlex.quote(base)
+        code, out = self.ssh(user, key, f"/usr/bin/stat -f %Su {q} && /bin/test -w {q}")
+        owner = out.strip()
+        if code == 0 and owner == user:
+            self.ok(f"{user} owns {base} and can write there")
+        else:
+            self.miss(f"{user} does not own {base} or cannot write there (owner {owner[:40] or 'unknown'}, "
+                      f"ssh answered {code}); fix it as the admin: sudo chown {user}:staff {base} && "
+                      f"sudo chmod 750 {base}")
 
     def whoami(self, user, key, wanted, said):
         """Copies the guard into a fresh guest folder of user's, runs whoami-check --guard there, and removes it."""
