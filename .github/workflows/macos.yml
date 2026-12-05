@@ -4,8 +4,11 @@
 # unit tests; and the arm64 stub bundle, built by tools/build-bundle and judged by the lipo, entitlements, bundle and
 # link gates, then launched for its self-test. Pull requests that touch only docs/ skip this job. Every tool
 # downloaded here comes through tools/fetch-pinned and its checksum.
+# Beside it, the miri job runs Miri over the pure-Rust crates on the nightly tools/gates/toolchain.toml pins, after a
+# known-bad control that Miri must stop.
 # Plan-Step: P0.13.3
 # Plan-Step: P0.13.5
+# Plan-Step: P0.28.1
 name: macos
 
 on:
@@ -131,3 +134,41 @@ jobs:
         run: |
           "$RUNNER_TEMP/bundle/bin/Shellborne" --self-test
           "$RUNNER_TEMP/bundle/app/Shellborne.app/Contents/MacOS/Shellborne" --self-test
+
+  miri:
+    runs-on: xcode-27 # runner-justified: Miri interprets the crates for the one target they ship for, aarch64-apple-darwin; minutes are free for a public repo
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use rustup's own proxies, not Homebrew's wrapper scripts
+        run: |
+          set -euo pipefail
+          proxies="$(brew --prefix rustup)/libexec/bin"
+          test -L "$proxies/rustc"
+          echo "$proxies" >> "$GITHUB_PATH"
+
+      - name: Install Rust as rust-toolchain.toml names it, and the nightly the toolchain record pins for Miri
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          nightly="$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["miri"]["nightly"])' "$GITHUB_WORKSPACE/tools/gates/toolchain.toml")"
+          case "$nightly" in
+            nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+            *) echo "the toolchain record's Miri nightly is not a dated nightly" >&2; exit 1 ;;
+          esac
+          rustup toolchain install "$nightly" --profile minimal --component miri,rust-src
+          echo "MIRI_NIGHTLY=$nightly" >> "$GITHUB_ENV"
+
+      - name: Build the standard library Miri interprets against
+        run: cargo "+$MIRI_NIGHTLY" miri setup
+
+      - name: Known-bad control, an out-of-bounds read Miri must stop
+        run: tools/miri-run control .
+
+      - name: Miri over the pure-Rust crates
+        run: tools/miri-run test .

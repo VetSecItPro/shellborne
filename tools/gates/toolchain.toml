@@ -25,3 +25,7 @@ aarch64-macos = "b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536
 version = "27.2"
 build = "27B52"
 sdk = "27.2"
+
+# Miri runs only on nightly Rust; this dated nightly is used for nothing else and ships nothing (Plan-Step: P0.28.1).
+[miri]
+nightly = "nightly-2026-12-04"

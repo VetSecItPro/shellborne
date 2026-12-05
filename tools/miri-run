@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Run Miri, Rust's undefined-behavior checker, over every workspace crate that has no route to foreign code
+(Plan-Step: P0.28.1). A run that finds undefined behavior fails, and so does a run where Miri is absent.
+
+Usage: miri-run [--cargo <path>] list <repo>
+       miri-run [--cargo <path>] test <repo>
+       miri-run [--cargo <path>] control <repo>
+
+Selection. A member qualifies when two things are true. First, it takes the workspace lints ([lints]
+workspace = true) and the workspace sets unsafe_code to forbid, so the compiler itself rejects foreign
+declarations and unsafe calls in its source. Second, its dependency graph (from cargo metadata, locked, offline,
+filtered to aarch64-apple-darwin; normal and dev edges at the top, normal edges deeper, nothing under a
+proc-macro) holds no member that misses the first condition, no package with a links key, no *-sys package and
+no libc. Doubtful crates stay in: Miri failing on one is loud, while a crate silently skipped is not.
+
+list: the qualifying crates on stdout, sorted, and the others with reasons on stderr. None qualifying is an error.
+
+test: reads [miri] nightly from tools/gates/toolchain.toml and insists on nightly-YYYY-MM-DD with a valid date.
+Refuses to start with MIRIFLAGS set, and adds no flags itself. Refuses a cfg(miri), cfg_attr(miri, ...) or
+cfg!(miri) anywhere in a qualifying crate's tracked Rust files, comments included, because such a line can hide a
+test from Miri. Confirms `cargo +<nightly> miri --version` works, then runs `cargo +<nightly> miri test --locked`
+with one -p per qualifying crate and no filters.
+
+control: copies tools/ci-controls/miri/good and bad (templates of Cargo.toml, Cargo.lock and src/lib.rs) into
+fresh temporary folders and runs Miri on each. Clean only if good passes and bad stops with Miri's "Undefined
+Behavior" report; anything else is refused and says which control misbehaved.
+
+Inputs come through the repo-rules reader (tracked, regular, unlinked files under its size cap). Children run
+under time limits and output caps, and stream their output to the log. Exit codes: 0 clean, 1 refused,
+2 broken or not run.
+"""
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+READER = pathlib.Path(__file__).resolve().parent / "gates" / "repo-rules"
+TOOL = "miri-run"
+RECORD = "tools/gates/toolchain.toml"
+CONTROLS = "tools/ci-controls/miri"
+CONTROL_FILES = ("Cargo.toml", "Cargo.lock", "src/lib.rs")
+TEMPLATE = ".template"
+TARGET = "aarch64-apple-darwin"
+UB_REPORT = "Undefined Behavior"
+FOREIGN_NAMES = ("libc",)
+
+METADATA_SECONDS = 300
+VERSION_SECONDS = 120
+MIRI_SECONDS = 60 * 60
+METADATA_CAP = 32 * 1024 * 1024  # bytes of cargo metadata kept; more breaks the run
+VERSION_CAP = 64 * 1024
+STREAM_CAP = 64 * 1024 * 1024  # bytes a Miri run may print in all; more breaks the run
+TAIL_CAP = 1024 * 1024  # bytes of a Miri run's last output kept to look for its report
+
+PIN = re.compile(r"^nightly-([0-9]{4})-([0-9]{2})-([0-9]{2})$")
+SKIP = re.compile(r"\bcfg(?:_attr)?!?\s*\([^)]*\bmiri\b")
+
+# Known-bad controls for the readers themselves: values every run must refuse or find, beside ones it must not.
+PIN_CONTROLS = (("nightly", "stable", "1.100.1", "nightly-2026-02-30", "nightly-2026-11", "nightly-2026-11-30-x"),
+                "nightly-2026-11-30")
+SKIP_CONTROLS = (("#[cfg_attr(miri, ignore)]", "#[cfg(not(miri))]", "if cfg!(miri) {", "#[cfg(any(test, miri))]"),
+                 ("#[cfg(test)]", "let miri = 1;", "#[cfg_attr(test, derive(Debug))]"))
+
+
+def reader():
+    """The repo-rules module, loaded from the gates folder without writing bytecode next to it."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("repo_rules", str(READER))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def pin_value(text):
+    """The nightly name when it is dated with a real calendar date, else None."""
+    found = PIN.match(text) if isinstance(text, str) else None
+    if not found:
+        return None
+    try:
+        datetime.date(int(found.group(1)), int(found.group(2)), int(found.group(3)))
+    except ValueError:
+        return None
+    return text
+
+
+def prove_controls(rr):
+    """Each seeded bad value must be refused and each good one accepted, or this tool cannot fail."""
+    bad_pins, good_pin = PIN_CONTROLS
+    if any(pin_value(value) for value in bad_pins) or pin_value(good_pin) is None:
+        raise rr.Broken("a seeded floating pin was not refused, so this check cannot fail")
+    found, clean = SKIP_CONTROLS
+    if not all(SKIP.search(line) for line in found) or any(SKIP.search(line) for line in clean):
+        raise rr.Broken("the seeded skips under Miri were not told apart from clean lines, so this check cannot fail")
+
+
+class Repo:
+    def __init__(self, rr, path):
+        self.path = pathlib.Path(path)
+        if not (self.path / "Cargo.toml").is_file():
+            raise rr.Broken(f"{rr.shown(str(path))} holds no Cargo.toml")
+        self.names = set(rr.tracked(self.path))
+
+    def toml(self, rr, name):
+        if name not in self.names:
+            raise rr.Broken(f"{rr.shown(name)} is not tracked")
+        try:
+            return tomllib.loads(rr.read_source(self.path, name))
+        except tomllib.TOMLDecodeError:
+            raise rr.Broken(f"{rr.shown(name)} is not valid TOML")
+
+
+def child_env():
+    """The environment a child gets: this one, with an empty MIRIFLAGS removed (a non-empty one is refused)."""
+    env = dict(os.environ)
+    env.pop("MIRIFLAGS", None)
+    return env
+
+
+def capture(rr, what, argv, cwd, seconds, cap):
+    """A child's standard output as bytes and its exit code; stderr is kept to a short tail for the message."""
+    try:
+        child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=child_env())
+    except OSError as error:
+        raise rr.Broken(f"{what} cannot run: {error.strerror}")
+    out, err, size, deadline = [], bytearray(), 0, time.monotonic() + seconds
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            selector.register(child.stderr, selectors.EVENT_READ)
+            open_streams = 2
+            while open_streams:
+                left = deadline - time.monotonic()
+                ready = selector.select(timeout=left) if left > 0 else []
+                if not ready:
+                    raise rr.Broken(f"{what} did not finish in {seconds} seconds")
+                for key, _ in ready:
+                    chunk = os.read(key.fileobj.fileno(), 64 * 1024)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        open_streams -= 1
+                    elif key.fileobj is child.stdout:
+                        size += len(chunk)
+                        if size > cap:
+                            raise rr.Broken(f"{what} printed past the {cap}-byte output cap")
+                        out.append(chunk)
+                    else:
+                        err.extend(chunk)
+                        del err[:-4096]
+        code = child.wait(timeout=max(1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise rr.Broken(f"{what} did not exit in {seconds} seconds")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+        child.stderr.close()
+    return b"".join(out), code, bytes(err).decode("utf-8", "replace")
+
+
+def stream(rr, what, argv, cwd):
+    """Run a Miri child with its output passed through for the log; its exit code and the tail of its output."""
+    try:
+        child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, env=child_env())
+    except OSError as error:
+        raise rr.Broken(f"{what} cannot run: {error.strerror}")
+    tail, size, deadline = bytearray(), 0, time.monotonic() + MIRI_SECONDS
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not selector.select(timeout=left):
+                    raise rr.Broken(f"{what} did not finish in {MIRI_SECONDS} seconds")
+                chunk = os.read(child.stdout.fileno(), 64 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > STREAM_CAP:
+                    raise rr.Broken(f"{what} printed past the {STREAM_CAP}-byte output cap")
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                tail.extend(chunk)
+                del tail[:-TAIL_CAP]
+        code = child.wait(timeout=max(1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise rr.Broken(f"{what} did not exit in {MIRI_SECONDS} seconds")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+    return code, bytes(tail).decode("utf-8", "replace")
+
+
+def lint_level(value):
+    return value.get("level") if isinstance(value, dict) else value
+
+
+def select(rr, repo, cargo):
+    """The selected crates as {name: crate folder relative to the repo}, and {name: reason} for the rest."""
+    root = repo.toml(rr, "Cargo.toml")
+    workspace = root.get("workspace") if isinstance(root.get("workspace"), dict) else {}
+    lints = workspace.get("lints", {}).get("rust", {}) if isinstance(workspace.get("lints"), dict) else {}
+    forbid = isinstance(lints, dict) and lint_level(lints.get("unsafe_code")) == "forbid"
+    data, code, err = capture(rr, "cargo metadata", [cargo, "metadata", "--format-version", "1", "--locked",
+                                                     "--offline", "--filter-platform", TARGET, "--manifest-path",
+                                                     str(repo.path / "Cargo.toml")],
+                              repo.path, METADATA_SECONDS, METADATA_CAP)
+    if code != 0:
+        detail = (err.strip().splitlines() or ["no output"])[-1]
+        raise rr.Broken(f"cargo metadata exited with status {code}: {rr.shown(detail)}")
+    try:
+        meta = json.loads(data)
+        packages = {p["id"]: p for p in meta["packages"]}
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+        members = list(meta["workspace_members"])
+    except (ValueError, KeyError, TypeError):
+        raise rr.Broken("cargo metadata printed nothing this tool can read")
+    base = repo.path.resolve()
+    folders, own = {}, {}
+    for pid in members:
+        package = packages.get(pid)
+        if package is None:
+            raise rr.Broken("cargo metadata names a workspace member it does not describe")
+        manifest = pathlib.Path(package["manifest_path"]).resolve()
+        try:
+            rel = manifest.relative_to(base).as_posix()
+        except ValueError:
+            raise rr.Broken(f"workspace member {rr.shown(package['name'])} lies outside the repository")
+        member_toml = repo.toml(rr, rel)
+        member_lints = member_toml.get("lints")
+        inherits = isinstance(member_lints, dict) and member_lints.get("workspace") is True
+        folders[pid] = rel[: -len("Cargo.toml")]
+        own[pid] = None if forbid and inherits else "allows unsafe code (it does not inherit the workspace forbid)"
+
+    def foreign(pid):
+        """Why this package reaches foreign code by itself, or None."""
+        package = packages[pid]
+        if pid in own and own[pid]:
+            return own[pid]
+        if package.get("links"):
+            return "declares links"
+        if package["name"].endswith("-sys"):
+            return "is a -sys crate"
+        if package["name"] in FOREIGN_NAMES:
+            return f"is {package['name']}"
+        return None
+
+    def proc_macro(pid):
+        return any("proc-macro" in target.get("kind", []) for target in packages[pid].get("targets", []))
+
+    selected, excluded = {}, {}
+    for start in members:
+        name = packages[start]["name"]
+        seen, stack, reason = set(), [(start, True)], None
+        while stack and reason is None:
+            pid, dev = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if pid not in packages or pid not in nodes:
+                raise rr.Broken("cargo metadata's dependency graph names a package it does not describe")
+            if pid != start and proc_macro(pid):
+                continue
+            why = foreign(pid)
+            if why is not None:
+                reason = why if pid == start else f"reaches {packages[pid]['name']}, which {why}"
+                break
+            for dep in nodes[pid].get("deps", []):
+                kinds = {kind.get("kind") for kind in dep.get("dep_kinds", [])}
+                if None in kinds or (dev and "dev" in kinds):
+                    stack.append((dep["pkg"], False))
+        if reason is None:
+            selected[name] = folders[start]
+        else:
+            excluded[name] = reason
+    if not selected:
+        raise rr.Broken("no workspace member is pure-Rust, so there is nothing for Miri to run; that is never a pass")
+    return selected, excluded
+
+
+def read_pin(rr, repo):
+    record = repo.toml(rr, RECORD)
+    section = record.get("miri")
+    value = section.get("nightly") if isinstance(section, dict) else None
+    if value is None:
+        raise rr.Broken(f"{RECORD} pins no [miri] nightly")
+    if pin_value(value) is None:
+        raise rr.Broken(f"{RECORD} [miri] nightly is not a nightly dated with a real calendar date")
+    return value
+
+
+def check_flags(rr):
+    if os.environ.get("MIRIFLAGS", "").strip():
+        raise rr.Broken("MIRIFLAGS is set in the environment; a flag there can turn a Miri check off, so the run "
+                        "takes none")
+
+
+def check_miri(rr, cargo, pin, cwd):
+    out, code, err = capture(rr, "cargo miri --version", [cargo, "+" + pin, "miri", "--version"], cwd,
+                             VERSION_SECONDS, VERSION_CAP)
+    text = out.decode("utf-8", "replace").strip()
+    if code != 0 or not text.lower().startswith("miri"):
+        detail = (err.strip().splitlines() or ["no output"])[-1]
+        raise rr.Broken(f"Miri cannot run on {pin}: {rr.shown(detail)}; install it with rustup toolchain install "
+                        f"{pin} --profile minimal --component miri,rust-src")
+    print(f"{TOOL}: {rr.shown(text)} on {pin}", file=sys.stderr)
+
+
+def check_skips(rr, repo, selected):
+    refusals = []
+    for folder in sorted(set(selected.values())):
+        for name in sorted(n for n in repo.names if n.startswith(folder) and n.endswith(".rs")):
+            for number, line in enumerate(rr.read_source(repo.path, name).splitlines(), 1):
+                if SKIP.search(line):
+                    refusals.append(f"{TOOL}: refused skip-under-miri: {rr.shown(name)}:{number}: a test may not "
+                                    "change under Miri; make it smaller instead")
+    return refusals
+
+
+def resolve_cargo(rr, cargo):
+    found = shutil.which(cargo) if os.sep not in cargo else cargo
+    if not found or not os.access(found, os.X_OK):
+        raise rr.Broken(f"cargo is not found: {rr.shown(cargo)}")
+    return found
+
+
+def run_list(rr, repo, cargo):
+    selected, excluded = select(rr, repo, cargo)
+    for name in sorted(excluded):
+        print(f"excluded {name}: {excluded[name]}", file=sys.stderr)
+    for name in sorted(selected):
+        print(name)
+    return 0
+
+
+def run_test(rr, repo, cargo):
+    check_flags(rr)
+    pin = read_pin(rr, repo)
+    selected, excluded = select(rr, repo, cargo)
+    for name in sorted(excluded):
+        print(f"excluded {name}: {excluded[name]}", file=sys.stderr)
+    refusals = check_skips(rr, repo, selected)
+    if refusals:
+        for line in refusals:
+            print(line, file=sys.stderr)
+        return 1
+    check_miri(rr, cargo, pin, repo.path)
+    argv = [cargo, "+" + pin, "miri", "test", "--locked"]
+    for name in sorted(selected):
+        argv += ["-p", name]
+    print(f"{TOOL}: Miri over {len(selected)} crates: {', '.join(sorted(selected))}", file=sys.stderr)
+    code, _ = stream(rr, "cargo miri test", argv, repo.path)
+    if code != 0:
+        print(f"{TOOL}: refused miri: cargo miri test exited with status {code}", file=sys.stderr)
+        return 1
+    print(f"{TOOL}: clean", file=sys.stderr)
+    return 0
+
+
+def copy_control(rr, repo, which, into):
+    """One control's template files, tracked, copied with the suffix dropped."""
+    folder = into / which
+    for rel in CONTROL_FILES:
+        name = f"{CONTROLS}/{which}/{rel}{TEMPLATE}"
+        if name not in repo.names:
+            raise rr.Broken(f"the {which} Miri control lacks {rr.shown(name)}")
+        target = folder / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(rr.read_source(repo.path, name))
+    return folder
+
+
+def run_control(rr, repo, cargo):
+    check_flags(rr)
+    pin = read_pin(rr, repo)
+    check_miri(rr, cargo, pin, repo.path)
+    refusals = []
+    with tempfile.TemporaryDirectory(prefix="miri-control-") as scratch:
+        into = pathlib.Path(scratch)
+        folders = {which: copy_control(rr, repo, which, into) for which in ("good", "bad")}
+        good, _ = stream(rr, "the good Miri control", [cargo, "+" + pin, "miri", "test", "--locked"], folders["good"])
+        bad, bad_tail = stream(rr, "the bad Miri control", [cargo, "+" + pin, "miri", "test", "--locked"],
+                               folders["bad"])
+    if good != 0:
+        refusals.append(f"{TOOL}: refused control: the good control failed (status {good}), so a red bad control "
+                        "would prove nothing")
+    if bad == 0:
+        refusals.append(f"{TOOL}: refused control: the bad control passed; Miri did not report its out-of-bounds read")
+    elif UB_REPORT not in bad_tail:
+        refusals.append(f"{TOOL}: refused control: the bad control failed (status {bad}) without Miri's "
+                        f"{UB_REPORT} report, so it failed for some other reason")
+    if refusals:
+        for line in refusals:
+            print(line, file=sys.stderr)
+        return 1
+    print(f"{TOOL}: control refused as expected: the bad control stopped on {UB_REPORT} and the good one passed",
+          file=sys.stderr)
+    return 0
+
+
+VERBS = {"list": run_list, "test": run_test, "control": run_control}
+USAGE = f"usage: {TOOL} [--cargo <path>] list|test|control <repo>"
+
+
+def main(argv):
+    try:
+        rr = reader()
+    except Exception as error:  # a reader that cannot load is a broken check, never a pass
+        print(f"{TOOL}: broken: cannot load the repo-rules reader: {type(error).__name__}", file=sys.stderr)
+        return 2
+    try:
+        rest, cargo = list(argv[1:]), "cargo"
+        if rest[:1] == ["--cargo"]:
+            if len(rest) < 2:
+                raise rr.Broken(USAGE)
+            cargo = rest[1]
+            rest = rest[2:]
+        if len(rest) != 2 or rest[0] not in VERBS:
+            raise rr.Broken(USAGE)
+        prove_controls(rr)
+        cargo = resolve_cargo(rr, cargo)
+        repo = Repo(rr, rest[1])
+        return VERBS[rest[0]](rr, repo, cargo)
+    except rr.Broken as error:
+        print(f"{TOOL}: broken: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

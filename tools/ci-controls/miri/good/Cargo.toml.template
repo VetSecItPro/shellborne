@@ -1,0 +1,10 @@
+# A Miri control crate, kept as a template so it never joins the workspace. tools/miri-run control copies it to a
+# temporary folder and runs it there. Plan-Step: P0.28.1
+[package]
+name = "miri-control-good"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace, so a copy never attaches to a workspace above it.
+[workspace]

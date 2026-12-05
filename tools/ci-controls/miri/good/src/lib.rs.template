@@ -1,0 +1,14 @@
+//! A Miri control. The good copy reads the last element of a four-byte array and must pass; the bad copy reads one
+//! element past the end and Miri must stop it with its Undefined Behavior report. Never built into Shellborne.
+//! Plan-Step: P0.28.1
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_through_a_raw_pointer() {
+        let data = [1u8, 2, 3, 4];
+        // SAFETY: in the good copy the offset names the last element; in the bad copy it is past the end on purpose.
+        let value = unsafe { data.as_ptr().add(data.len() - 1).read() };
+        std::hint::black_box(value);
+    }
+}
