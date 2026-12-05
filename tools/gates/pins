@@ -30,6 +30,8 @@ Reads the tracked files of <repo> and refuses:
     make, PowerShell, Python, Ruby and Perl suffixes, Makefiles, justfiles, Dockerfiles and Containerfiles,
     build.rs, Package.swift and build.zig. Stated limit: a word built at run time is not seen;
   - ghostty-pin: a Ghostty pin (a PIN.toml under a ghostty folder) whose commit is not 40 lowercase hex;
+  - ghostty-mixed, zig-mixed: two Ghostty pins in one tree that name different commits or different Zig versions;
+  - ghostty-target: a Ghostty pin whose targets list is anything but ["aarch64-macos"], the one architecture built;
   - zig-hash: a build.zig.zon dependency that is not a path inside the tree and has no hash;
   - docker-digest: a Dockerfile FROM, or a workflow container or service image, not pinned by sha256 digest.
 The download and build words and the helper's path live in pins.toml beside this file; --tables-from <ref> reads it from
@@ -800,16 +802,32 @@ def check_swift(rr, repo, names, findings):
             findings.append(("missing-lockfile", f"{rr.shown(name)} (no tracked Package.resolved beside it)"))
 
 
+GHOSTTY_TARGETS = ["aarch64-macos"]
+
+
 def check_ghostty(rr, deps, repo, names, findings):
-    for name in filter(deps.ghostty_pin, names):
+    commits, zigs = {}, {}
+    for name in sorted(filter(deps.ghostty_pin, names)):
         text = rr.read_source(repo, name)
         try:
-            commit = tomllib.loads(text).get("commit", "")
+            data = tomllib.loads(text)
         except tomllib.TOMLDecodeError:
             raise Broken(f"{rr.shown(name)} is not valid TOML")
+        commit = data.get("commit", "")
         if not REVISION.match(str(commit)):
             number = deps.line_holding(text, r"^\s*commit\s*=")
             findings.append(("ghostty-pin", f"{rr.shown(name)}:{number} (not a 40-hex commit)"))
+        commits.setdefault(str(commit), []).append(rr.shown(name))
+        if "zig" in data:
+            zigs.setdefault(str(data["zig"]), []).append(rr.shown(name))
+        if "targets" in data and data["targets"] != GHOSTTY_TARGETS:
+            number = deps.line_holding(text, r"^\s*targets\s*=")
+            findings.append(("ghostty-target", f"{rr.shown(name)}:{number} (the engine is built for "
+                                               f"{GHOSTTY_TARGETS[0]} only)"))
+    for kind, seen, what in (("ghostty-mixed", commits, "Ghostty commits"), ("zig-mixed", zigs, "Zig versions")):
+        if len(seen) > 1:
+            places = sorted(place for group in seen.values() for place in group)
+            findings.append((kind, f"{', '.join(places)} ({len(seen)} different {what} in one tree)"))
 
 
 def check_zig(rr, deps, repo, names, findings):
