@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Term lint: the Intel support policy names what ends support by evidence, never by a date (plan step P0.12.5).
+"""Term lint: the supported-Mac statement changes on evidence, never by a date (plan steps P0.12.5, P0.12.9).
 
 Usage: term-lint <repo> [--tables-from <ref>]
 
-Reads the tracked docs/intel-support-policy.md of <repo> (git ls-files, through the bounded reader in repo-rules
+Reads the tracked docs/supported-macs.md of <repo> (git ls-files, through the bounded reader in repo-rules
 beside this file) and the phrase table schedule-terms.toml beside this file, the one table the plan's own schedule
 lint reads too. With --tables-from the table is read from that commit instead (git cat-file blob
 <ref>:tools/gates/schedule-terms.toml), so a branch cannot delete a term and add the wording it matched. Every term
-in the table binds the policy: a date, a month, a year, a quarter or a duration in digits or words. The text is read
-with each run of whitespace collapsed to one space, so a phrase wrapped across lines is still one phrase, and a hit
-is reported at the line where it starts. A line holding any term is refused as schedule-term, naming the file, the
-line and the term, never the text. A policy that is missing or untracked is refused as missing-policy, never clean.
+in the table binds the statement: a date, a month, a year, a quarter or a duration in digits or words. The text is
+read with each run of whitespace collapsed to one space, so a phrase wrapped across lines is still one phrase, and a
+hit is reported at the line where it starts. A line holding any term is refused as schedule-term, naming the file,
+the line and the term, never the text. A statement that is missing or untracked is refused as missing-policy, never
+clean, and no other page stands in for it.
 
 The table is typed exactly: a missing, malformed or empty table, an unknown field, or a pattern that does not compile
 is broken. Every run first proves the table against known-bad and known-good sentences for each scope, so a table
@@ -30,7 +31,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 TABLE = HERE / "schedule-terms.toml"
 SOURCE_READER = HERE / "repo-rules"
 GATE = "term-lint"
-POLICY = "docs/intel-support-policy.md"
+POLICY = "docs/supported-macs.md"
 SCOPES = ("plan", "policy")  # a plan term binds both lints; a policy term binds the policy page only
 TERM_FIELDS = {"name", "scope", "ignore_case", "pattern"}
 TERM_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -53,8 +54,8 @@ CONTROLS = {  # the fallback for a table with no [controls]: (sentences each sco
                 "Support continues for a two-year window.", "Support ends in september.",
                 "Support ends in SEPTEMBER.", "Support ends in Q3FY27.", "Support ends after 8760 hours.",
                 "Support continues for two\nyears."),
-               ("Support ends on evidence, not on a date, and a 24-hour soak on the iMac stays a release gate.",
-                "You may need a 72 hours soak, and each build is universal.")),
+               ("Support ends on evidence, not on a date, and a 24-hour soak on an Apple silicon Mac stays a release "
+                "gate.", "You may need a 72 hours soak, and each build is arm64 only.")),
 }
 
 

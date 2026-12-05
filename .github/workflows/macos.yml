@@ -1,8 +1,8 @@
 # Hosted macOS arm64 checks on every pull request and every push to main: the toolchain gate against the pinned
 # Xcode (its version read from tools/gates/toolchain.toml and chosen by path), Rust (as rust-toolchain.toml names it) and Zig (as tools/gates/toolchain.toml records it);
 # the dependency gate with the base commit's tables; a locked build and test of the Rust workspace; the Swift
-# unit tests; and the universal stub bundle, built by tools/build-bundle and judged by the lipo, entitlements, bundle
-# and link gates, then launched for its self-test. Pull requests that touch only docs/ skip this job. Every tool
+# unit tests; and the arm64 stub bundle, built by tools/build-bundle and judged by the lipo, entitlements, bundle and
+# link gates, then launched for its self-test. Pull requests that touch only docs/ skip this job. Every tool
 # downloaded here comes through tools/fetch-pinned and its checksum.
 # Plan-Step: P0.13.3
 # Plan-Step: P0.13.5
@@ -93,13 +93,13 @@ jobs:
           cargo build --locked --workspace
           cargo test --locked --workspace
 
-      - name: Build the universal stub bundle
+      - name: Build the arm64 stub bundle
         run: tools/build-bundle "$RUNNER_TEMP/bundle"
 
       - name: Unit tests of the Swift package
         run: swift test --package-path apple
 
-      - name: Universal gate over every built binary
+      - name: Architecture gate, arm64 alone, over every built binary
         run: tools/gates/lipo "$RUNNER_TEMP/bundle"
 
       - name: Entitlements gate, with the base commit's tables

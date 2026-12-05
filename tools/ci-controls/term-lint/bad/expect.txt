@@ -1,1 +1,1 @@
-term-lint: refused schedule-term: docs/intel-support-policy.md:3
+term-lint: refused schedule-term: docs/supported-macs.md:3

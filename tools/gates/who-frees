@@ -11,7 +11,7 @@ What it looks at, in tracked .rs and .swift files only:
 Each one needs a plain // comment that starts with "who-frees:" above it. Attribute lines, doc comments and other
 comment lines may sit between the two; a blank line or any other code ends the search, so one comment explains
 one function only, and two boundary functions that start on one line are refused, since one comment would cover both. The reason after the marker must hold real words and no placeholder word, by the same test
-repo-rules applies to its x86-only marker.
+repo-rules applies to a rule's reason marker.
 
 This gate reads text; it does not compile or parse. String literals and comments are blanked before it looks for a
 function, and string literals are blanked before it looks for the marker, so neither can be faked from inside a

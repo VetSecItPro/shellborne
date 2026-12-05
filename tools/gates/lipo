@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Universal gate: every Mach-O in a bundle carries exactly the arm64 and x86_64 slices (plan steps P0.12.2, P0.12.3).
+"""Architecture gate: every Mach-O in a bundle carries exactly one slice, arm64 (plan steps P0.12.3, P0.12.9).
 
 Usage: lipo <bundle>
 
 Walks the bundle with the Mach-O reader in mach-o-reader beside this file, the one link-check uses: a Mach-O is known
 by its first four bytes, never by name, suffix or execute bit; a symlink inside the bundle is skipped, since its
 target is judged where it lives; a symlink out of the bundle or a directory that cannot be read is broken. Each
-Mach-O must report exactly arm64 and x86_64 from lipo -archs:
-    missing-slice   a universal file without one of the two slices, naming the slice
-    thin            a file that is not universal, whichever slice it holds
-    extra-slice     a slice beyond the two, arm64e included, naming the slice
-A file that is not a Mach-O is counted, not judged. A file with Mach-O magic that lipo cannot read is broken, and a
-bundle with no Mach-O is not run, never clean. The gate proves the slices exist, not that they work, and it never
-builds, runs or launches anything.
+Mach-O must report exactly arm64 from lipo -archs, whether the file is thin or a fat file holding that one slice:
+    missing-slice   a file without the arm64 slice, naming it
+    extra-slice     any slice but arm64, x86_64 and arm64e included, naming the slice
+Shellborne builds for Apple silicon only, so an x86_64 slice is always refused. A file that is not a Mach-O is
+counted, not judged. A file with Mach-O magic that lipo cannot read is broken, and a bundle with no Mach-O is not
+run, never clean. The gate proves the slice exists, not that it works, and it never builds, runs or launches
+anything.
 
 Every scan is bounded: at most MAX_FILES entries walked, MAX_BINARY_BYTES per binary, MAX_OUTPUT bytes from one lipo
 run, MAX_SECONDS for the whole run, and at most MAX_FINDINGS refusals kept and listed, the rest counted. A refusal
@@ -28,7 +28,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 SHARED = HERE / "mach-o-reader"
-REQUIRED = ("arm64", "x86_64")
+REQUIRED = "arm64"
 MAX_FILES = 200000
 MAX_BINARY_BYTES = 1024 * 1024 * 1024
 MAX_OUTPUT = 64 * 1024
@@ -71,13 +71,9 @@ def judge(bundle):
         judged += 1
         rel = MO.shown(path.relative_to(bundle).as_posix())
         slices = read.archs(path)
-        if not read.is_universal(path):
-            found.add(("thin", f"{rel} {' '.join(MO.shown(s) for s in slices)}"))
-            continue
-        for arch in REQUIRED:
-            if arch not in slices:
-                found.add(("missing-slice", f"{rel} {arch}"))
-        for arch in sorted(set(slices) - set(REQUIRED)):
+        if REQUIRED not in slices:
+            found.add(("missing-slice", f"{rel} {REQUIRED}"))
+        for arch in sorted(set(slices) - {REQUIRED}):
             found.add(("extra-slice", f"{rel} {MO.shown(arch)}"))
     if not judged:
         raise MO.Broken(f"not run: no Mach-O in {MO.shown(str(bundle))}")

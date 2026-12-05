@@ -40,7 +40,7 @@ args = ["{repo}"]
 
 [gates.term-lint]
 args = ["{repo}"]
-copy = ["docs/intel-support-policy.md"]
+copy = ["docs/supported-macs.md"]
 
 [gates.hidden-chars]
 args = ["{repo}"]

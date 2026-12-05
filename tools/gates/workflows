@@ -492,7 +492,18 @@ def main(argv):
         if not version or version[0] != ACTIONLINT:
             return broken(f"actionlint {version[0] if version else 'unknown'} found, {ACTIONLINT} pinned")
         try:
-            code, out, err, cut = run_capped([tool, "-no-color", "-oneline", *map(str, workflows)], lint_timeout())
+            # actionlint looks for its config at the root of the git repository it finds, which for a tree nested
+            # in another repository (public-seed in the private folder) is not the judged tree; so the judged
+            # tree's own tracked config, and only that, is handed over by path.
+            tracked = set(rr.tracked(repo))
+            config = []
+            for name in (".github/actionlint.yaml", ".github/actionlint.yml"):
+                path = repo / name
+                if name in tracked and path.is_file() and not path.is_symlink():
+                    config = ["-config-file", str(path)]
+                    break
+            code, out, err, cut = run_capped([tool, "-no-color", "-oneline", *config, *map(str, workflows)],
+                                             lint_timeout())
         except Broken as error:
             return broken(str(error))
         reported = [line for line in out.splitlines() if line.strip()]

@@ -1,0 +1,3 @@
+// x86-only: the copy routine needs its own path on this processor
+#[cfg(target_arch = "x86_64")]
+fn fast() {}

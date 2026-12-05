@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""build-bundle: build the universal stub bundle the binary gates judge (plan steps P0.13.3, P0.13.5).
+"""build-bundle: build the arm64 stub bundle the binary gates judge (plan steps P0.13.3, P0.13.5, P0.12.9).
 
 Usage: build-bundle <output root>
 
 Run from inside the repository: it builds the git top level of the current folder. The output root must not exist yet or must be an
 empty folder: a root that already holds anything is refused untouched (exit 2). Into it this writes:
-  bin/  the app executable Shellborne and every other binary tools/gates/entitlements.toml lists, side by side:
-        lipo merges the two architecture builds of each into one file, and codesign gives it a local (ad-hoc)
-        signature carrying the runtime-hardening option and the entitlements file the table names for it; the app's
-        executable is copied out of the signed bundle, so it is the bundle's own file;
-  app/  Shellborne.app, holding an Info.plist and the same signed app executable, signed as a bundle.
-Rust builds with cargo build --release --locked for both Apple targets (CARGO_TARGET_DIR is honored); Swift
-builds the Shellborne product of apple/ for both architectures with swift build -c release. Intermediate files
+  bin/  the app executable Shellborne and every other binary tools/gates/entitlements.toml lists, side by side, each
+        thin arm64: codesign gives each a local (ad-hoc) signature carrying the runtime-hardening option and the
+        entitlements file the table names for it; the app's executable is copied out of the signed bundle, so it is
+        the bundle's own file;
+  app/  Shellborne.app, holding an Info.plist with a minimum of macOS 27 and the same signed app executable, signed
+        as a bundle.
+Shellborne builds for Apple silicon only, at a deployment target of macOS 27. Rust builds with cargo build --release
+--locked for aarch64-apple-darwin with that deployment target in its environment (CARGO_TARGET_DIR is honored), and
+lipo -archs must report exactly arm64 for each product before it is copied; Swift builds the Shellborne product of
+apple/ for arm64 with swift build -c release, its target taken from apple/Package.swift. Intermediate files
 stay in cargo's and SwiftPM's own build folders; only the products land in the output root. Each step runs in a
 session of its own with a time limit (BUILD_BUNDLE_STEP_SECONDS may lower it) and a cap on the bytes it prints; past
 either its whole process group is ended and the run is broken. The bundle's version
@@ -31,7 +34,8 @@ import time
 import tomllib
 
 REPO = None  # set by main() to the git top level of the current folder
-TARGETS = {"aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64"}
+TARGET = "aarch64-apple-darwin"  # Apple silicon only
+ARCH = "arm64"
 APP = "Shellborne"
 STEP_SECONDS = 1800
 DRAIN_SECONDS = 5  # how long the pipes may stay open after the step's group is ended
@@ -101,14 +105,14 @@ def end_group(process):
         pass
 
 
-def run(step, argv, cwd=None):
+def run(step, argv, cwd=None, env=None):
     """Runs one build step in a session of its own, reading its output through a byte cap and its time through a
     limit; past either, or on any error, its whole group is ended. Returns its standard output; its output is shown
     (the last bytes only) when it fails."""
     limit = step_seconds()
     before = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)  # no stop lands between the spawn and the cleanup
     try:
-        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
     except OSError as error:
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
@@ -216,21 +220,21 @@ def cargo_target_dir():
 
 def build_rust(names, bin_dir):
     target_dir = cargo_target_dir()
-    for triple in TARGETS:
-        run(f"cargo build for {triple}", ["cargo", "build", "--release", "--locked", "--workspace", "--bins",
-                                          "--target", triple], cwd=REPO)
+    run(f"cargo build for {TARGET}", ["cargo", "build", "--release", "--locked", "--workspace", "--bins", "--target",
+                                      TARGET], cwd=REPO, env=dict(os.environ, MACOSX_DEPLOYMENT_TARGET="27.0"))
     for name in names:
-        slices = [str(target_dir / triple / "release" / name) for triple in TARGETS]
-        for path in slices:
-            if not os.path.isfile(path):
-                raise Broken(f"cargo build produced no {path}")
-        run(f"lipo for {name}", ["lipo", "-create", *slices, "-output", str(bin_dir / name)])
+        path = target_dir / TARGET / "release" / name
+        if not path.is_file():
+            raise Broken(f"cargo build produced no {path}")
+        archs = run(f"lipo -archs for {name}", ["lipo", "-archs", str(path)]).split()
+        if archs != [ARCH]:
+            raise Broken(f"cargo build produced {name} with slices {' '.join(archs) or 'none'}, not {ARCH} alone")
+        shutil.copy2(path, bin_dir / name)
 
 
 def build_swift():
     package = REPO / "apple"
-    arches = [arg for arch in TARGETS.values() for arg in ("--arch", arch)]
-    args = ["swift", "build", "-c", "release", "--package-path", str(package), *arches]
+    args = ["swift", "build", "-c", "release", "--package-path", str(package), "--arch", ARCH]
     run("swift build", [*args, "--product", APP])
     built = pathlib.Path(run("swift build --show-bin-path", [*args, "--show-bin-path"]).strip()) / APP
     if not built.is_file():
@@ -259,7 +263,7 @@ def build_app(built, bin_dir, app_dir, plist):
     version = version_of(built)
     info = {"CFBundleExecutable": APP, "CFBundleIdentifier": "dev.shellborne.Shellborne", "CFBundleName": APP,
             "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version, "CFBundleVersion": version,
-            "LSMinimumSystemVersion": "26.0"}
+            "LSMinimumSystemVersion": "27.0"}
     (bundle / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copy2(built, bundle / "Contents" / "MacOS" / APP)
     sign(bundle, plist)
@@ -291,7 +295,7 @@ def main(argv):
     except Interrupted as stop:
         print(f"build-bundle: broken: stopped by {stop}; the running step's process group was ended", file=sys.stderr)
         return 2
-    print(f"build-bundle: built {len(listed)} universal binaries in {bin_dir} and {APP}.app in {app_dir}")
+    print(f"build-bundle: built {len(listed)} arm64 binaries in {bin_dir} and {APP}.app in {app_dir}")
     return 0
 
 

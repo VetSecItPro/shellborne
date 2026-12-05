@@ -1,5 +1,5 @@
 # Schedule phrase table (plan steps P0.5.8 and P0.12.5). One table, read by two lints: tools/gates/term-lint for the
-# published Intel support policy, and the plan's own schedule lint. Neither keeps a second list.
+# published supported-Mac statement, and the plan's own schedule lint. Neither keeps a second list.
 #
 # Each [[term]] is a regular expression with a name. A "plan" term binds both lints: a calendar date, a week or
 # month count, a quarter with its year, a deadline or a timebox. A "policy" term binds only the policy page, which
@@ -193,6 +193,6 @@ refuse = [
     "Support continues for two\nyears.",
 ]
 pass = [
-    "Support ends on evidence, not on a date, and a 24-hour soak on the iMac stays a release gate.",
-    "You may need a 72 hours soak, and each build is universal.",
+    "Support ends on evidence, not on a date, and a 24-hour soak on an Apple silicon Mac stays a release gate.",
+    "You may need a 72 hours soak, and each build is arm64 only.",
 ]

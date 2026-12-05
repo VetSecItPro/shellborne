@@ -1,0 +1,1 @@
+build-settings: refused archs: apple/Config/Build.xcconfig:2

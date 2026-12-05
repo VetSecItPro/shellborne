@@ -93,9 +93,6 @@ class Reader:
     def is_mach_o(self, path):
         return self.magic(path) in THIN | UNIVERSAL
 
-    def is_universal(self, path):
-        return self.magic(path) in UNIVERSAL
-
     def run(self, command):
         """Run a listed instrument by its absolute path in a minimal environment, with its output capped at
         max_output bytes and its time capped by the run's deadline. A program of the same name earlier on PATH is

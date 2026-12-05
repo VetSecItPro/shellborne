@@ -10,7 +10,7 @@ let uiTargetSettings: [SwiftSetting] = warningsAsErrors + [.defaultIsolation(Mai
 
 let package = Package(
     name: "Shellborne",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS("27.0")],
     targets: [
         .target(name: "EngineSurface", dependencies: [], swiftSettings: warningsAsErrors + [.strictMemorySafety()]),
         .target(name: "TerminalView", dependencies: ["EngineSurface"], swiftSettings: uiTargetSettings),

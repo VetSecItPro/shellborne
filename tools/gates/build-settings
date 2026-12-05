@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build settings gate: while Intel is supported, every build targets macOS 26 for both slices (plan step P0.12.4).
+"""Build settings gate: every build targets macOS 27 and arm64 alone (plan steps P0.12.4, P0.12.9).
 
 Usage: build-settings <repo> [--stub <bundle>]
 
@@ -7,11 +7,13 @@ Reads the tracked settings text of <repo> (git ls-files, through the bounded rea
 apple/Package.swift and any other tracked Package.swift, every .xcconfig and .pbxproj, .cargo/config.toml, and every
 tracked script and workflow (a script suffix, a build file name, or a first line starting with #!). Every occurrence
 is judged, not only the project-level one, so an override in one target or one configuration is caught:
-    deployment-target          a deployment target that is not exactly macOS 26: a Package.swift platform, an
-                               xcconfig or project setting, an environment assignment, or a raw minimum-version or
-                               target-triple flag in unsafeFlags, a rustflag, a script or a workflow
+    deployment-target          a deployment target that is not exactly macOS 27, so 26 or lower and 28 or higher
+                               alike: a Package.swift platform, an xcconfig or project setting, an environment
+                               assignment, or a raw minimum-version or target-triple flag in unsafeFlags, a
+                               rustflag, a script or a workflow
     missing-deployment-target  apple/Package.swift untracked, or with no macOS platform
-    archs                      an ARCHS that does not name exactly arm64 and x86_64 ($(ARCHS_STANDARD) included)
+    archs                      an ARCHS that does not name arm64 alone: x86_64 beside it, x86_64 instead of it or
+                               $(ARCHS_STANDARD)
     missing-archs              a tracked xcconfig that sets no ARCHS, itself or through an #include of a tracked
                                xcconfig that does; or a project configuration name (Debug, Release and so on) for
                                which no XCBuildConfiguration of that name sets ARCHS or takes a base xcconfig. A
@@ -19,12 +21,12 @@ is judged, not only the project-level one, so an override in one target or one c
                                unit; the limit is that a target-only ARCHS also covers a sibling target of that
                                name. A tree with no xcconfig and no project file (SwiftPM only) is left to --stub,
                                which judges the slices it builds
-    excluded-archs             an EXCLUDED_ARCHS naming either slice, conditional or not
+    excluded-archs             an EXCLUDED_ARCHS naming arm64, conditional or not
     only-active-arch           ONLY_ACTIVE_ARCH = YES outside a Debug configuration
-In an xcconfig or project file the value must be the literal 26; in a script or workflow only a literal value is
+In an xcconfig or project file the value must be the literal 27; in a script or workflow only a literal value is
 judged, since a value computed when the build runs is out of reach. That is what --stub is for: it walks the built
 bundle with the Mach-O reader in mach-o-reader (the one lipo and link-check use), and every slice of every Mach-O
-must carry a macOS build version with a minimum of exactly 26, or is refused as slice-minimum, naming the slice. A
+must carry a macOS build version with a minimum of exactly 27, or is refused as slice-minimum, naming the slice. A
 bundle with no Mach-O is not run, never clean.
 
 A refusal reads "build-settings: refused <rule>: <file>[:<line>]" and never quotes the source, with control and
@@ -34,9 +36,9 @@ bytes from one tool run, MAX_SECONDS for the stub read, and at most MAX_FINDINGS
 Exit 0 clean, 1 refused, 2 broken or not run.
 
 The linker's -platform_version macos N and -macos(x)_version_min N (bare, through -Wl, or after -Xlinker), a versioned
--apple-darwinN triple (Darwin 25 is macOS 26; an unversioned triple names no version) and fish's set with an export
-flag are read too. A project file is read whole, comments removed, split on
-braces and semicolons outside quoted strings, so an object written on one line is judged like one split over lines.
+-apple-darwinN triple (Darwin 27 is macOS 27, as uname -r reports it there; an unversioned triple names no version)
+and fish's set with an export flag are read too. A project file is read whole, comments removed, split on braces
+and semicolons outside quoted strings, so an object written on one line is judged like one split over lines.
 A script or workflow line is judged with its # comment blanked, after its backslash continuations are joined, and each workflow or action run value is judged again as YAML joins it (pins reads both the same way). A minimum-version flag in a Swift file is judged only on code (comments and string literals blanked) and inside the
 string literals of an unsafeFlags call.
 """
@@ -55,7 +57,8 @@ SHARED = HERE / "mach-o-reader"
 COMMAND_READER = HERE / "pins"  # the one reader of shell continuations and YAML run values
 GATE = "build-settings"
 PACKAGE = "apple/Package.swift"
-SLICES = {"arm64", "x86_64"}
+ARCH = "arm64"  # Apple silicon only: the one architecture every build names
+FLOOR = "27"  # the one macOS deployment target
 MAX_DEPTH = 64
 MAX_FILES = 200000
 MAX_BINARY_BYTES = 1024 * 1024 * 1024
@@ -68,14 +71,14 @@ NAME = "MACOSX_DEPLOYMENT" + "_TARGET"  # split so this file's own text never re
 ASSIGNED = re.compile(NAME + r"(?:\[[^\]\n]*\])*[\"'\]]*\s*[:=]\s*(?:\{[^}\n]*?\bvalue\s*=\s*)?[\"']?(?P<v>[^\s\"';,}]*)")
 MIN_FLAG = re.compile(r"-m(?:macosx|macos)-version-min=[\"']?(?P<v>[^\s\"',)\]]*)")
 TRIPLE = re.compile(r"\b(?:arm64e?|arm64_32|aarch64|x86_64h?|i386)-apple-macos(?:x)?(?P<v>[0-9][0-9.]*)")
-# The linker's spellings, bare, through -Wl, or after -Xlinker; a versioned darwin triple (Darwin 25 is
-# macOS 26); and fish's set with an export flag.
+# The linker's spellings, bare, through -Wl, or after -Xlinker; a versioned darwin triple (Darwin 27 is
+# macOS 27); and fish's set with an export flag.
 LINK_SEP = r"(?:\s+-Xlinker\s+|\s+|,)"
 QUOTED_VERSION = r"(?P<q>['\"]?)(?P<v>[0-9][0-9.]*)(?P=q)"  # a shell removes matched quotes before the linker reads it
 LD_PLATFORM = re.compile(r"-platform_version" + LINK_SEP + r"(['\"]?)(?:macos|1)\1" + LINK_SEP + QUOTED_VERSION)
 LD_MIN = re.compile(r"-macos(?:x)?_version_min(?:" + LINK_SEP + r"|=)" + QUOTED_VERSION)
 DARWIN = re.compile(r"\b(?:arm64e?|arm64_32|aarch64|x86_64h?|i386)-apple-darwin(?P<d>[0-9]+)")
-DARWIN_FOR_26 = "25"
+DARWIN_FOR_FLOOR = "27"
 FISH = re.compile(r"\bset\s+(?:(?:-[A-Za-z]+|--export|--global|--universal)\s+)+" + NAME + r"\s+[\"']?(?P<v>[^\s\"';]+)")
 PLATFORM = re.compile(r"\.macOS\(")
 PLATFORM_FORM = re.compile(r"\.macOS\(\s*(?:\"(?P<s>[^\"\n]*)\"|\.v(?P<v>[0-9]+)(?:_(?P<m>[0-9]+))?)\s*\)")
@@ -102,10 +105,10 @@ COMMANDS = load("pins_commands", COMMAND_READER)
 BROKEN = (RR.Broken, MO.Broken, COMMANDS.Broken)  # every reader this gate loads names its own broken read
 
 
-def exact_26(value):
-    """True for 26, 26.0 or 26.0.0 and nothing else."""
+def exact_floor(value):
+    """True for 27, 27.0 or 27.0.0 and nothing else."""
     parts = value.split(".")
-    return 1 <= len(parts) <= 3 and parts[0] == "26" and all(p == "0" for p in parts[1:])
+    return 1 <= len(parts) <= 3 and parts[0] == FLOOR and all(p == "0" for p in parts[1:])
 
 
 def tokens(value):
@@ -114,10 +117,10 @@ def tokens(value):
 
 def flag_findings(line):
     """A raw minimum-version flag or versioned target triple on a line, wherever it appears, whose literal version is
-    not 26. A flag that takes its version from a setting is skipped, since the setting itself is judged."""
-    return (any(not exact_26(m.group("v").rstrip(".")) for pattern in (MIN_FLAG, TRIPLE, LD_PLATFORM, LD_MIN)
+    not 27. A flag that takes its version from a setting is skipped, since the setting itself is judged."""
+    return (any(not exact_floor(m.group("v").rstrip(".")) for pattern in (MIN_FLAG, TRIPLE, LD_PLATFORM, LD_MIN)
                 for m in pattern.finditer(line) if m.group("v")[:1].isdigit())
-            or any(m.group("d") != DARWIN_FOR_26 for m in DARWIN.finditer(line)))
+            or any(m.group("d") != DARWIN_FOR_FLOOR for m in DARWIN.finditer(line)))
 
 
 def literal_assignments(line):
@@ -218,9 +221,9 @@ def judge_package(name, text, found):
             if not form:
                 found.add(("deployment-target", where))
             elif form.group("s") is not None:
-                if not exact_26(form.group("s")):
+                if not exact_floor(form.group("s")):
                     found.add(("deployment-target", where))
-            elif form.group("v") != "26" or form.group("m") not in (None, "0"):
+            elif form.group("v") != FLOOR or form.group("m") not in (None, "0"):
                 found.add(("deployment-target", where))
         if flag_findings(visible[number - 1] if number <= len(visible) else ""):
             found.add(("deployment-target", where))
@@ -231,12 +234,12 @@ def judge_package(name, text, found):
 
 
 def judge_setting(key, value, debug, where, found):
-    """One xcconfig or project setting. The deployment target must be the literal 26 here."""
-    if key == NAME and not exact_26(value.strip("\"'")):
+    """One xcconfig or project setting. The deployment target must be the literal 27 here, and ARCHS arm64 alone."""
+    if key == NAME and not exact_floor(value.strip("\"'")):
         found.add(("deployment-target", where))
-    elif key == "ARCHS" and sorted(tokens(value)) != sorted(SLICES):
+    elif key == "ARCHS" and tokens(value) != [ARCH]:
         found.add(("archs", where))
-    elif key == "EXCLUDED_ARCHS" and SLICES & set(tokens(value)):
+    elif key == "EXCLUDED_ARCHS" and ARCH in tokens(value):
         found.add(("excluded-archs", where))
     elif key == "ONLY_ACTIVE_ARCH" and value.strip("\"'").upper() == "YES" and not debug:
         found.add(("only-active-arch", where))
@@ -461,7 +464,7 @@ def script_lines(name, text):
 def judge_script(name, text, found):
     for number, line in script_lines(name, text):
         line = without_comment(line)
-        if any(not exact_26(v.rstrip(".")) for v in literal_assignments(line)) or flag_findings(line):
+        if any(not exact_floor(v.rstrip(".")) for v in literal_assignments(line)) or flag_findings(line):
             found.add(("deployment-target", f"{RR.shown(name)}:{number}"))
 
 
@@ -531,7 +534,7 @@ def judge_stub(bundle, found):
         rel = MO.shown(path.relative_to(bundle).as_posix())
         for arch in read.archs(path):
             minimums = slice_minimums(read, path, arch)
-            if not minimums or not all(exact_26(m) for m in minimums):
+            if not minimums or not all(exact_floor(m) for m in minimums):
                 found.add(("slice-minimum", f"{rel} {MO.shown(arch)}"))
     if not judged:
         raise MO.Broken(f"not run: no Mach-O in {MO.shown(str(bundle))}")
