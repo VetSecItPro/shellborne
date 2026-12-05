@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""vm-provision: makes V1 from the recorded Apple restore image with the pinned Tart, and checks it (Plan-Step:
+P0.14.6, with the guest check of Plan-Step: P0.14.7).
+
+Usage:
+  vm-provision --create --ipsw <restore image file> [--vm <name>]
+  vm-provision --adopt [--ipsw-cache <folder>] [--vm <name>]
+  vm-provision --verify [--vm <name>] [--admin-key <file>] [--sbtest-key <file>]
+  common: [--images <file>] [--tart <file>] [--state-dir <folder>] [--ssh <file>] [--scp <file>]
+
+--create refuses any registry reference (an OCI name such as ghcr.io/..., a URL, or "latest") and anything that is
+not a local regular file reached without a link, by name and before Tart runs. It refuses a Tart that is not the
+pinned one, a VM that already exists, and a restore image whose SHA-256 differs from tools/harness/vm-images.toml.
+Then it runs tart create --from-ipsw=<file> --disk-size=<disk_gb> <name> and tart set <name> --cpu <cpu> --memory
+<memory_mb>, writes <state>/<name>.provenance.json with the image's hash, and prints the steps that need the guest
+admin password, which no script can take. Stated limit: the image is hashed and then handed to Tart by path, so a
+process in the same account could swap it in between.
+
+--adopt writes the provenance record for a VM made by hand, but only after hashing Tart's cached copy of the recorded
+image (<cache>/sha256:<hash>.ipsw) and finding the recorded hash; the record says "adopted", not "created".
+
+--verify is read-only and makes no change to the VM. It checks the pinned Tart, that the VM exists with its recorded
+CPU, memory and disk share and provenance record, and that it is running; then, logging in as the guest admin with
+the harness key, that the guest is a Virtualization-framework guest on the recorded macOS and build, that the guest
+Python is the recorded version and has os.waitid, and that tools/harness/whoami-check --guard, copied into the guest,
+refuses the guest admin (exit 1) and, logging in as the test account with its own key, passes it (exit 0). Each
+check prints ok or unmet. The first login records the guest's host key under the VM's name in <state>/known_hosts;
+every later login requires that key.
+
+Exit 0: created, adopted, or every check met. Exit 1: a named refusal or an unmet check. Exit 2: broken.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import re
+import secrets
+import shlex
+import stat
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+MAX_RESTORE = 64 * 1024 * 1024 * 1024
+CREATE_SECONDS = 3 * 3600
+DEFAULT_CACHE = pathlib.Path.home() / ".tart" / "cache" / "IPSWs"
+SCHEME = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*://")
+GUARD_FILES = ("whoami-check", "test-user", "borrowed-macs")
+
+
+def say(line):
+    print(f"vm-provision: {line}", flush=True)
+
+
+def load_common():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("vm_common", str(HERE / "vm-common"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def registry_reference(text):
+    """True for a name that reads as a prebuilt image in a registry: host/repository[:tag][@digest]."""
+    if "@sha256:" in text:
+        return True
+    first, slash, _rest = text.partition("/")
+    return bool(slash) and first not in ("", ".", "..") and ("." in first or ":" in first)
+
+
+def restore_image(vmc, text):
+    """The local restore image named by text, or a named refusal."""
+    if registry_reference(text):
+        raise vmc.Refused(f"{text!r} names a prebuilt image in a registry; V1 is made only from the recorded Apple "
+                          "restore image, never from a registry")
+    if SCHEME.match(text) or text == "latest":
+        raise vmc.Refused(f"{text!r} is not a local restore image file; download the recorded image first and name "
+                          "the file")
+    path = pathlib.Path(text).absolute()
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise vmc.Refused(f"{path} is not a local restore image file: it does not exist") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise vmc.Refused(f"{path} is not a local restore image file reached without a link")
+    return path
+
+
+def manual_steps(vm, images, admin_key):
+    name, admin, user = vm["name"], vm["guest_admin"], vm["guest_user"]
+    python_root = str(pathlib.PurePosixPath(vm["guest_python"]).parent.parent)
+    return [
+        f"1. Start {name} with a window (tart run {name}) and finish Setup Assistant, making the administrator "
+        f"account {admin}. Skip the Apple Account sign-in.",
+        f"2. In {name}, turn on Remote Login (System Settings, General, Sharing) for {admin} and {user}.",
+        f"3. From the host, install the harness key for {admin}: ssh-copy-id -i {admin_key}.pub "
+        f"{admin}@$(tart ip {name}). It asks for the {admin} password once.",
+        f"4. In {name}, install the guest Python {vm['guest_python_version']} at {python_root} from the "
+        f"python-build-standalone archive whose SHA-256 is {vm['guest_python_archive_sha256']}.",
+        f"5. In {name}, make the standard account {user}: sudo sysadminctl -addUser {user} -password - "
+        "(it asks for each password; none is typed on a command line).",
+        f"6. Install {user}'s own restricted harness key: {sbtest_key_command(vm)}",
+        "Then run vm-provision --verify; it checks each step above.",
+    ]
+
+
+def sbtest_key_command(vm, admin_key="~/.ssh/shellborne_vm_ed25519", key="~/.ssh/shellborne_vm_sbtest_ed25519"):
+    """The one-time owner commands that let the test account log in with Remote Login and give it its own key,
+    restricted (no pty, no forwarding)."""
+    name, admin, user = vm["name"], vm["guest_admin"], vm["guest_user"]
+    remote = (f"sudo dseditgroup -o edit -a {user} -t user com.apple.access_ssh && "
+              f"sudo install -d -m 700 -o {user} -g staff /Users/{user}/.ssh && "
+              f"{{ printf 'restrict '; cat /tmp/{user}-key.pub; }} | sudo tee /Users/{user}/.ssh/authorized_keys "
+              f">/dev/null && sudo chown {user}:staff /Users/{user}/.ssh/authorized_keys && "
+              f"sudo chmod 600 /Users/{user}/.ssh/authorized_keys && rm /tmp/{user}-key.pub")
+    return (f"ssh-keygen -t ed25519 -N '' -C shellborne-vm-run -f {key}; "
+            f"scp -i {admin_key} {key}.pub {admin}@$(tart ip {name}):/tmp/{user}-key.pub; "
+            f"ssh -t -i {admin_key} {admin}@$(tart ip {name}) {shlex.quote(remote)} "
+            "(sudo asks for the admin password; it installs the key into authorized_keys)")
+
+
+def create(vmc, args, images, vm, tart):
+    image = restore_image(vmc, args.ipsw)
+    binary = vmc.check_tart(tart, images)
+    if vmc.vm_state(binary, vm["name"]) is not None:
+        raise vmc.Refused(f"the VM {vm['name']} already exists; it is never made again over itself")
+    found = vmc.sha256_file(image, MAX_RESTORE)
+    if found != vm["restore_image_sha256"]:
+        raise vmc.Refused(f"the restore image {image} has SHA-256 {found}, which differs from the recorded "
+                          f"{vm['restore_image_sha256']}")
+    say(f"the restore image matches the recorded SHA-256; creating {vm['name']} (this takes a while)")
+    code, _ = vmc.run([binary, "create", f"--from-ipsw={image}", f"--disk-size={vm['disk_gb']}", vm["name"]],
+                      vmc.MAX_ANSWER, CREATE_SECONDS)
+    if code != 0:
+        raise vmc.Broken(f"tart create answered {code}")
+    code, _ = vmc.run([binary, "set", vm["name"], "--cpu", str(vm["cpu"]), "--memory", str(vm["memory_mb"])])
+    if code != 0:
+        raise vmc.Broken(f"tart set answered {code}; {vm['name']} exists without its recorded share")
+    vmc.write_provenance(args.state_dir, vm["name"], found, "created")
+    say(f"created {vm['name']} from the recorded restore image with {vm['cpu']} CPUs, {vm['memory_mb']} MB of "
+        f"memory and a {vm['disk_gb']} GB disk")
+    say("these steps need the guest admin password, so a person does them:")
+    for step in manual_steps(vm, images, args.admin_key):
+        print(f"  {step}", flush=True)
+    return 0
+
+
+def adopt(vmc, args, images, vm, tart):
+    binary = vmc.check_tart(tart, images)
+    if vmc.vm_state(binary, vm["name"]) is None:
+        raise vmc.Refused(f"the VM {vm['name']} does not exist")
+    cached = pathlib.Path(args.ipsw_cache) / f"sha256:{vm['restore_image_sha256']}.ipsw"
+    found = vmc.sha256_file(cached, MAX_RESTORE)
+    if found != vm["restore_image_sha256"]:
+        raise vmc.Refused(f"the cached restore image {cached} has SHA-256 {found}, which differs from the recorded "
+                          f"{vm['restore_image_sha256']}")
+    vmc.write_provenance(args.state_dir, vm["name"], found, "adopted")
+    say(f"recorded {vm['name']} as adopted from the restore image with the recorded SHA-256; Tart's cached copy "
+        "matches, and the creation itself was not watched by this tool")
+    return 0
+
+
+class Verify:
+    def __init__(self, vmc, args, images, vm, tart):
+        self.vmc, self.args, self.images, self.vm, self.tart = vmc, args, images, vm, tart
+        self.unmet = 0
+        self.ip = None
+
+    def ok(self, line):
+        say(f"ok: {line}")
+
+    def miss(self, line):
+        self.unmet += 1
+        say(f"unmet: {line}")
+
+    def ssh(self, user, key, command, accept_new=False, seconds=None):
+        argv = self.vmc.ssh_argv(self.args.ssh, key, self.args.state_dir, self.vm["name"], user, self.ip, command,
+                                 accept_new)
+        code, out = self.vmc.run(argv, self.vmc.MAX_ANSWER, seconds or self.vmc.SSH_SECONDS)
+        return code, out.decode("utf-8", "replace")
+
+    def scp(self, key, source, target):
+        argv = self.vmc.scp_argv(self.args.scp, key, self.args.state_dir, self.vm["name"], source, target)
+        code, _ = self.vmc.run(argv, self.vmc.MAX_ANSWER, self.vmc.SSH_SECONDS)
+        return code
+
+    def run(self):
+        vmc, vm = self.vmc, self.vm
+        try:
+            binary = vmc.check_tart(self.tart, self.images)
+        except vmc.Refused as error:
+            self.miss(str(error))
+            return self.finish()
+        self.ok(f"Tart is the pinned {self.images['tart']['version']}")
+        state = vmc.vm_state(binary, vm["name"])
+        if state is None:
+            self.miss(f"the VM {vm['name']} does not exist; make it with vm-provision --create")
+            return self.finish()
+        self.share(binary)
+        self.provenance()
+        if state != "running":
+            self.miss(f"{vm['name']} is {state}, so the guest steps cannot be checked; start it with "
+                      f"tart run --no-graphics {vm['name']}")
+            return self.finish()
+        self.ip = vmc.vm_ip(binary, vm["name"])
+        self.guest()
+        return self.finish()
+
+    def share(self, binary):
+        vm = self.vm
+        got = self.vmc.tart_json(binary, ["get", vm["name"], "--format", "json"])
+        if not isinstance(got, dict):
+            raise self.vmc.Broken(f"tart get gave no settings for {vm['name']}")
+        wanted = (("CPU", got.get("CPU"), vm["cpu"], ""), ("memory", got.get("Memory"), vm["memory_mb"], " MB"),
+                  ("disk", got.get("Disk"), vm["disk_gb"], " GB"))
+        for label, value, recorded, unit in wanted:
+            if value == recorded and not isinstance(value, bool):
+                self.ok(f"{label} is the recorded {recorded}{unit}")
+            else:
+                self.miss(f"{label} is {value!r}{unit}, not the recorded {recorded}{unit}")
+
+    def provenance(self):
+        record = self.vmc.read_provenance(self.args.state_dir, self.vm["name"])
+        if record is None:
+            self.miss(f"no provenance record for {self.vm['name']}; run vm-provision --adopt if it was made by hand")
+        elif record["restore_image_sha256"] != self.vm["restore_image_sha256"]:
+            self.miss("the provenance record names another restore image than the recorded one")
+        else:
+            self.ok(f"made from the recorded restore image {self.vm['restore_image_sha256']} "
+                    f"({record.get('how', 'unknown')})")
+
+    def guest(self):
+        vm, admin_key = self.vm, self.args.admin_key
+        admin, user, python = vm["guest_admin"], vm["guest_user"], vm["guest_python"]
+        code, _ = self.ssh(admin, admin_key, "/usr/bin/true", accept_new=True)
+        if code != 0:
+            self.miss(f"cannot log in as {admin} with {admin_key} (ssh answered {code}); finish manual steps 1 to 3")
+            return
+        self.ok(f"logged in as {admin}")
+        code, out = self.ssh(admin, admin_key, "/usr/sbin/sysctl -n kern.hv_vmm_present hw.model")
+        lines = out.split("\n")
+        if code == 0 and len(lines) >= 2 and lines[0] == "1" and lines[1].startswith("VirtualMac"):
+            self.ok(f"the guest is a virtual machine ({lines[1][:40]})")
+        else:
+            self.miss("the guest does not answer as a Virtualization-framework virtual machine")
+        code, out = self.ssh(admin, admin_key, "/usr/bin/sw_vers -productVersion; /usr/bin/sw_vers -buildVersion")
+        if code == 0 and out.split() == [vm["macos"], vm["build"]]:
+            self.ok(f"the guest runs macOS {vm['macos']} ({vm['build']})")
+        else:
+            self.miss(f"the guest does not answer macOS {vm['macos']} ({vm['build']})")
+        code, out = self.ssh(admin, admin_key, f"{shlex.quote(python)} -I -c "
+                             + shlex.quote("import os, sys; os.waitid; print(sys.version.split()[0])"))
+        if code == 0 and out.strip() == vm["guest_python_version"]:
+            self.ok(f"the guest Python is {vm['guest_python_version']} with os.waitid")
+        else:
+            self.miss(f"the guest Python at {python} is not {vm['guest_python_version']} with os.waitid; "
+                      "finish manual step 4")
+        self.whoami(admin, admin_key, 1, f"this runs as {admin}")
+        key = pathlib.Path(self.args.sbtest_key)
+        if not key.is_file():
+            self.miss(f"no key for {user} at {key}; finish manual step 6, which installs it into {user}'s "
+                      f"authorized_keys: {sbtest_key_command(vm, key=key)}")
+            return
+        self.whoami(user, key, 0, None)
+
+    def whoami(self, user, key, wanted, said):
+        """Copies the guard into a fresh guest folder of user's, runs whoami-check --guard there, and removes it."""
+        python = self.vm["guest_python"]
+        folder = f"/tmp/sb-verify-{secrets.token_hex(8)}"
+        label = f"whoami-check --guard as {user} in the guest"
+        code, _ = self.ssh(user, key, f"/bin/mkdir -m 700 {folder}")
+        if code != 0:
+            self.miss(f"{label}: cannot log in as {user} or make {folder} (ssh answered {code})")
+            return
+        try:
+            for name in GUARD_FILES:
+                if self.scp(key, HERE / name, f"{user}@{self.ip}:{folder}/{name}") != 0:
+                    self.miss(f"{label}: cannot copy {name} into the guest")
+                    return
+            code, out = self.ssh(user, key, f"{shlex.quote(python)} -I {folder}/whoami-check --guard")
+        finally:
+            self.ssh(user, key, f"/bin/rm -rf {folder}")
+        answer = out.strip().replace("\n", " ")[:300]
+        if code == wanted and (said is None or said in out):
+            self.ok(f"{label} exits {code}: {answer}")
+        else:
+            self.miss(f"{label} exits {code}, not {wanted}: {answer}")
+
+    def finish(self):
+        if self.unmet:
+            say(f"{self.unmet} check{'s' if self.unmet != 1 else ''} unmet")
+            return 1
+        say(f"{self.vm['name']} is ready: every check met")
+        return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="vm-provision")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--create", action="store_true")
+    mode.add_argument("--adopt", action="store_true")
+    mode.add_argument("--verify", action="store_true")
+    parser.add_argument("--ipsw")
+    parser.add_argument("--ipsw-cache", default=str(DEFAULT_CACHE))
+    parser.add_argument("--vm")
+    parser.add_argument("--images")
+    parser.add_argument("--tart")
+    parser.add_argument("--state-dir")
+    parser.add_argument("--ssh")
+    parser.add_argument("--scp")
+    parser.add_argument("--admin-key")
+    parser.add_argument("--sbtest-key")
+    args = parser.parse_args(argv)
+    try:
+        vmc = load_common()
+    except Exception as error:  # a helper that cannot load is broken, never a traceback
+        say(f"broken: cannot load vm-common: {error}")
+        return 2
+    args.ssh = args.ssh or vmc.SSH
+    args.scp = args.scp or vmc.SCP
+    args.admin_key = args.admin_key or str(vmc.DEFAULT_ADMIN_KEY)
+    args.sbtest_key = args.sbtest_key or str(vmc.DEFAULT_SBTEST_KEY)
+    tart = args.tart or str(vmc.DEFAULT_TART)
+    if args.create and not args.ipsw:
+        say("refused: --create names the restore image file with --ipsw")
+        return 1
+    try:
+        images = vmc.load_images(args.images or vmc.IMAGES)
+        vm = vmc.vm_record(images, args.vm)
+        args.state_dir = str(vmc.state_folder(args.state_dir or vmc.DEFAULT_STATE))
+        if args.create:
+            return create(vmc, args, images, vm, tart)
+        if args.adopt:
+            return adopt(vmc, args, images, vm, tart)
+        return Verify(vmc, args, images, vm, tart).run()
+    except vmc.Refused as error:
+        say(f"refused: {error}")
+        return 1
+    except vmc.Broken as error:
+        say(f"broken: {error}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

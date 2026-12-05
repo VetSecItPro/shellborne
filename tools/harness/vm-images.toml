@@ -1,0 +1,27 @@
+# The pinned Tart and the virtual machines destructive suites run in (Plan-Step: P0.14.6).
+#
+# tools/harness/vm-provision makes each VM only from a local Apple restore image whose SHA-256 is the one recorded
+# here, never from a registry, and gives it the CPU, memory and disk share recorded here. vm-provision, vm-run and
+# vm-isolation-check refuse a Tart whose version or binary SHA-256 differs from [tart]. archive_sha256 is the release
+# archive the binary came from. The CPU and memory share is proposed until baselined on the host.
+
+[tart]
+version = "2.42.0"
+archive_sha256 = "a95dda214b5f676298430d665a8174992e6b300dd20c653385b60481ae819ddf"
+binary_sha256 = "5e079375399baeee828b053bc64fac0238a801cc0b5254344b4bc0c8a0626e69"
+
+[[vm]]
+name = "sb-v1-macos27"
+macos = "27.2.1"
+build = "26B131"
+restore_image_sha256 = "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f"
+disk_gb = 120
+cpu = 8
+memory_mb = 49152
+guest_admin = "admin"
+guest_user = "sbtest"
+guest_base = "/Users/sbtest"
+guest_python = "/Users/Shared/shellborne-python/bin/python3"
+guest_python_version = "3.15.2"
+# python-build-standalone 20261201, the archive the guest Python was installed from
+guest_python_archive_sha256 = "f29fe3f13c4f939806e1c28bf3da86068b91c93f5dc9c27811cda8371d43f354"

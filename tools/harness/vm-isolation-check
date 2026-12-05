@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""vm-isolation-check: does the host keep answering while a VM panics or stalls? (Plan-Step: P0.14.10)
+
+Usage: vm-isolation-check --fault panic|stall [--vm <name>] [--seconds <s>] [--probe-limit-ms <ms>]
+                          [--control-seconds <s>] [--panic-dir <folder>] [--host-probe <file>]
+                          [--admin-key <file>] [--sbtest-key <file>] [--images <file>] [--tart <file>]
+                          [--state-dir <folder>] [--ssh <file>]
+
+The VM must be running. Before the fault, a control probe (a login as the guest test account that runs
+/usr/bin/true) must answer within --control-seconds (default 10), or the check cannot see the guest and is broken.
+Then the fault starts:
+- panic: logs in as the guest admin with a terminal and runs sudo dtrace -w -n 'BEGIN { panic(); }'. sudo asks for
+  the guest admin password at this terminal; the tool never reads or holds it. Stated limit: destructive DTrace is
+  refused while the guest's System Integrity Protection is fully on, so a guest that has not allowed DTrace does not
+  panic, and the control below reports that as broken.
+- stall: logs in as the guest test account and leaves a load running that keeps every guest CPU busy and fills
+  memory up to twice the recorded share, then holds it until the VM is stopped.
+
+For --seconds (default 120) the host probe starts --host-probe (default /usr/bin/true) about every 200 ms and times
+each answer against --probe-limit-ms (default 500, proposed until baselined on the host), while the control probe
+keeps logging in to the guest, one at a time; a login that does not answer within --control-seconds, or fails, is
+reported unresponsive. Then the fault's login is ended, the VM is stopped, and the host's panic folder (default
+/Library/Logs/DiagnosticReports) is compared with its listing from before the fault.
+
+Exit 0: every host probe answered within the limit, no new panic file appeared on the host, and the control probe was
+reported unresponsive during the fault. Exit 1: refused, a host probe answered late or a new host panic file
+appeared. Exit 2: broken, the guest kept answering (the fault did not take, so there is no evidence), the control
+could not see the guest before the fault, the VM was not running or was not seen stopped, or a tool failed.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+DEFAULT_PANIC_DIR = "/Library/Logs/DiagnosticReports"
+MAX_PANIC_NAMES = 10000
+TICK = 0.2
+BLOCK_MIB = 64
+PANIC_COMMAND = "sudo dtrace -w -n 'BEGIN { panic(); }'"
+STALL_CODE = """# shellborne stall (Plan-Step: P0.14.10): busy every CPU and fill memory until the VM is stopped
+import os, time
+for _ in range(os.cpu_count() or 1):
+    if os.fork() == 0:
+        while True:
+            pass
+hog = []
+for _ in range({blocks}):
+    block = bytearray({block_bytes})
+    block[::4096] = b"\\1" * ((len(block) + 4095) // 4096)  # touch every page so the memory is really used
+    hog.append(block)
+while True:
+    time.sleep(60)
+"""
+
+
+def say(line):
+    print(f"vm-isolation-check: {line}", flush=True)
+
+
+def load_common():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("vm_common", str(HERE / "vm-common"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def bounded(low, high, kind=float):
+    def parse(text):
+        value = kind(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"must be from {low} to {high}")
+        return value
+    return parse
+
+
+def start(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
+    return subprocess.Popen([str(part) for part in argv], stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
+def end(process):
+    """Ends a process's whole group while its leader is uncollected, then collects it within 5 seconds."""
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def panic_names(vmc, folder):
+    """The names of the panic files in the host's panic folder, at most MAX_PANIC_NAMES entries looked at."""
+    names = set()
+    try:
+        with os.scandir(folder) as entries:
+            for count, entry in enumerate(entries):
+                if count >= MAX_PANIC_NAMES:
+                    raise vmc.Broken(f"the panic folder {folder} holds more than {MAX_PANIC_NAMES} entries")
+                if entry.name.endswith(".panic"):
+                    names.add(entry.name)
+    except OSError as error:
+        raise vmc.Broken(f"the panic folder {folder} cannot be listed: {error.strerror}") from None
+    return names
+
+
+def host_probe(probe, limit):
+    """Seconds the host probe took to start and finish, or None when it did not finish within twice the limit."""
+    began = time.monotonic()
+    try:
+        process = start([probe])
+    except OSError:
+        return None
+    try:
+        process.wait(timeout=max(2 * limit, 0.05))
+    except subprocess.TimeoutExpired:
+        end(process)
+        return None
+    return time.monotonic() - began
+
+
+class Check:
+    def __init__(self, vmc, args, vm, tart):
+        self.vmc, self.args, self.vm, self.tart = vmc, args, vm, tart
+        self.ip = None
+
+    def ssh(self, user, key, command, tty=False):
+        return self.vmc.ssh_argv(self.args.ssh, key, self.args.state_dir, self.vm["name"], user, self.ip, command,
+                                 tty=tty)
+
+    def control(self):
+        return self.ssh(self.vm["guest_user"], self.args.sbtest_key, "/usr/bin/true")
+
+    def fault(self):
+        if self.args.fault == "panic":
+            return start(self.ssh(self.vm["guest_admin"], self.args.admin_key, PANIC_COMMAND, tty=True),
+                         stdin=None, stdout=None)
+        code = STALL_CODE.format(blocks=2 * self.vm["memory_mb"] // BLOCK_MIB, block_bytes=BLOCK_MIB * 1024 * 1024)
+        command = (f"/usr/bin/nohup {shlex.quote(self.vm['guest_python'])} -I -c {shlex.quote(code)} "
+                   "</dev/null >/dev/null 2>&1 &")
+        return start(self.ssh(self.vm["guest_user"], self.args.sbtest_key, command))
+
+    def go(self):
+        vmc, args = self.vmc, self.args
+        state = vmc.vm_state(self.tart, self.vm["name"])
+        if state != "running":
+            raise vmc.Broken(f"{self.vm['name']} is {state or 'missing'}; start it before checking isolation")
+        self.ip = vmc.vm_ip(self.tart, self.vm["name"])
+        before = panic_names(vmc, args.panic_dir)
+        try:
+            code, _ = vmc.run(self.control(), vmc.MAX_ANSWER, args.control_seconds)
+        except vmc.Broken:
+            code = None
+        if code != 0:
+            raise vmc.Broken("the control probe could not reach the guest before the fault, so the check cannot "
+                             "see the guest; nothing was faulted")
+        say(f"the control probe answered before the fault; starting the {args.fault}")
+        limit = args.probe_limit_ms / 1000
+        probes, late, worst = 0, 0, 0.0
+        answered, unresponsive = 0, 0
+        flight, flight_began = None, 0.0
+        fault = self.fault()
+        stopped = False
+        try:
+            deadline = time.monotonic() + args.seconds
+            while time.monotonic() < deadline:
+                took = host_probe(args.host_probe, limit)
+                probes += 1
+                if took is None or took > limit:
+                    late += 1
+                worst = max(worst, took if took is not None else 2 * limit)
+                if flight is not None:
+                    if flight.poll() is not None:
+                        if flight.returncode == 0:
+                            answered += 1
+                        else:
+                            unresponsive += 1
+                        flight.wait()
+                        flight = None
+                    elif time.monotonic() - flight_began > args.control_seconds:
+                        end(flight)
+                        flight = None
+                        unresponsive += 1
+                if flight is None and not unresponsive:
+                    flight, flight_began = start(self.control()), time.monotonic()
+                time.sleep(TICK)
+        finally:
+            for process in (fault, flight):
+                if process is not None:
+                    end(process)
+            try:
+                stopped = vmc.stop_vm(self.tart, self.vm["name"])
+            except vmc.Broken as error:
+                say(f"the VM's state after stopping could not be read: {error}")
+        new = sorted(panic_names(vmc, args.panic_dir) - before)
+        limit_ms = f"{args.probe_limit_ms:g} ms"
+        seen = (f"the host probe ran {probes} times, worst {worst * 1000:.0f} ms against the proposed {limit_ms} "
+                f"limit; the control probe answered {answered} and was unresponsive {unresponsive} times")
+        if not stopped:
+            say(f"broken: {self.vm['name']} was not seen stopped after the {args.fault}; {seen}")
+            return 2
+        if late:
+            say(f"refused: the host probe answered late {late} of {probes} times during the {args.fault}, past the "
+                f"proposed {limit_ms} limit; {seen}")
+            return 1
+        if new:
+            say(f"refused: a new panic file appeared on the host during the {args.fault}: {', '.join(new[:5])}")
+            return 1
+        if not unresponsive:
+            say(f"broken: the guest kept answering through the {args.fault}, so the fault did not take and this is "
+                f"no evidence of isolation; {seen}")
+            return 2
+        say(f"isolated: through the {args.fault} the host kept answering within the proposed {limit_ms} limit, "
+            f"no new panic file appeared on the host, and the control probe on the guest was reported unresponsive; "
+            f"{seen}; {self.vm['name']} is stopped")
+        return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="vm-isolation-check")
+    parser.add_argument("--fault", required=True, choices=("panic", "stall"))
+    parser.add_argument("--vm")
+    parser.add_argument("--seconds", type=bounded(2, 3600), default=120.0)
+    parser.add_argument("--probe-limit-ms", type=bounded(1, 60000), default=500.0)
+    parser.add_argument("--control-seconds", type=bounded(1, 120), default=10.0)
+    parser.add_argument("--panic-dir", default=DEFAULT_PANIC_DIR)
+    parser.add_argument("--host-probe", default="/usr/bin/true")
+    parser.add_argument("--admin-key")
+    parser.add_argument("--sbtest-key")
+    parser.add_argument("--images")
+    parser.add_argument("--tart")
+    parser.add_argument("--state-dir")
+    parser.add_argument("--ssh")
+    args = parser.parse_args(argv)
+    try:
+        vmc = load_common()
+    except Exception as error:  # a helper that cannot load is broken, never a traceback
+        say(f"broken: cannot load vm-common: {error}")
+        return 2
+    args.ssh = args.ssh or vmc.SSH
+    args.admin_key = args.admin_key or str(vmc.DEFAULT_ADMIN_KEY)
+    args.sbtest_key = args.sbtest_key or str(vmc.DEFAULT_SBTEST_KEY)
+    try:
+        images = vmc.load_images(args.images or vmc.IMAGES)
+        vm = vmc.vm_record(images, args.vm)
+        args.state_dir = str(vmc.state_folder(args.state_dir or vmc.DEFAULT_STATE))
+        tart = vmc.check_tart(args.tart or str(vmc.DEFAULT_TART), images)
+        return Check(vmc, args, vm, tart).go()
+    except vmc.Refused as error:
+        say(f"refused: {error}")
+        return 1
+    except vmc.Broken as error:
+        say(f"broken: {error}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

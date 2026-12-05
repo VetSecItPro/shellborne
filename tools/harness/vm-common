@@ -1,0 +1,307 @@
+"""Shared by vm-provision, vm-run and vm-isolation-check (Plan-Step: P0.14.6). Not a tool: it is not executable, and
+each tool loads it from the file beside it.
+
+vm-images.toml beside this file is the one record of the pinned Tart and of each VM: the Apple restore image's
+SHA-256 it was made from, its macOS, its CPU, memory and disk share, its guest accounts and its guest Python. It is
+read through a byte cap and checked field by field; anything else raises Broken.
+
+Every Tart, ssh and scp call goes through tools/gates/bounded-read's run_capped: a session of its own, its output read
+through a byte cap and its time through a limit, its whole group ended past either. ssh never reads the person's ssh
+configuration (-F /dev/null), never asks for a password (BatchMode), offers only the one key it is given, forwards
+nothing, and checks the guest's host key under the VM's name (HostKeyAlias) in a known_hosts file of the harness's
+own, so the key follows the VM when its address changes.
+"""
+import datetime
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import stat
+import sys
+import tomllib
+import zoneinfo
+
+HERE = pathlib.Path(__file__).resolve().parent
+IMAGES = HERE / "vm-images.toml"
+BOUNDED_READ = HERE.parent / "gates" / "bounded-read"
+HOME = pathlib.Path.home()
+DEFAULT_TART = HOME / ".local" / "shellborne-tools" / "bin" / "tart"
+DEFAULT_STATE = HOME / ".local" / "shellborne-tools" / "vm"
+DEFAULT_ADMIN_KEY = HOME / ".ssh" / "shellborne_vm_ed25519"
+DEFAULT_SBTEST_KEY = HOME / ".ssh" / "shellborne_vm_sbtest_ed25519"
+SSH = "/usr/bin/ssh"
+SCP = "/usr/bin/scp"
+
+MAX_IMAGES = 64 * 1024
+MAX_TART = 512 * 1024 * 1024
+MAX_ANSWER = 64 * 1024
+TART_SECONDS = 60
+SSH_SECONDS = 60
+CONNECT_SECONDS = 10
+HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+VM_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}", re.ASCII)
+ACCOUNT = re.compile(r"[a-z_][a-z0-9_]{0,30}", re.ASCII)
+VERSION = re.compile(r"[0-9]+(\.[0-9]+){1,3}", re.ASCII)
+BUILD = re.compile(r"[0-9]{2}[A-Z][0-9]{1,5}[a-z]?", re.ASCII)
+GUEST_PATH = re.compile(r"/[A-Za-z0-9._/@+-]{1,255}", re.ASCII)
+
+
+class Refused(Exception):
+    """A named refusal: exit 1."""
+
+
+class Broken(Exception):
+    """The tool cannot give an answer: exit 2."""
+
+
+def bounded_reader():
+    """The gates' bounded reader, loaded from tools/gates/bounded-read without writing bytecode beside it."""
+    sys.dont_write_bytecode = True
+    try:
+        loader = importlib.machinery.SourceFileLoader("bounded_read", str(BOUNDED_READ))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+    except Exception as error:  # a reader that cannot load is broken, never a traceback
+        raise Broken(f"cannot load bounded-read: {error}") from None
+    return module
+
+
+BR = bounded_reader()
+
+
+def run(argv, cap=MAX_ANSWER, seconds=TART_SECONDS):
+    """(exit status, output) of one bounded call; a call past its cap or its time, or one that cannot start, is
+    Broken."""
+    try:
+        return BR.run_capped([str(part) for part in argv], cap, seconds)
+    except BR.Unreadable as error:
+        raise Broken(str(error)) from None
+
+
+def ct_now():
+    return datetime.datetime.now(zoneinfo.ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M CT")
+
+
+def sha256_file(path, cap):
+    """The SHA-256 of a regular file reached without a link, of at most cap bytes, read in chunks."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Refused(f"{path} cannot be opened: {error.strerror}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused(f"{path} is not a regular file")
+        digest, size = hashlib.sha256(), 0
+        while True:
+            chunk = os.read(fd, 8 * 1024 * 1024)
+            if not chunk:
+                return digest.hexdigest()
+            size += len(chunk)
+            if size > cap:
+                raise Refused(f"{path} is larger than {cap} bytes")
+            digest.update(chunk)
+    except OSError as error:
+        raise Broken(f"{path} cannot be read: {error.strerror}") from None
+    finally:
+        os.close(fd)
+
+
+def _field(table, key, kind, pattern=None, where=""):
+    value = table.get(key)
+    if not isinstance(value, kind) or isinstance(value, bool):
+        raise Broken(f"vm-images.toml: {where}{key} is missing or not a {kind.__name__}")
+    if pattern is not None and not pattern.fullmatch(value):
+        raise Broken(f"vm-images.toml: {where}{key} is malformed")
+    return value
+
+
+TART_KEYS = {"version", "archive_sha256", "binary_sha256"}
+VM_KEYS = {"name", "macos", "build", "restore_image_sha256", "disk_gb", "cpu", "memory_mb", "guest_admin",
+           "guest_user", "guest_base", "guest_python", "guest_python_version", "guest_python_archive_sha256"}
+
+
+def load_images(path=IMAGES):
+    """The image file, checked: exactly the known tables and keys, each of its type and shape."""
+    try:
+        images = tomllib.loads(BR.read_text(str(path), MAX_IMAGES))
+    except BR.Unreadable as error:
+        raise Broken(f"vm-images.toml: {error}") from None
+    except tomllib.TOMLDecodeError as error:
+        raise Broken(f"vm-images.toml is not TOML: {error}") from None
+    if set(images) != {"tart", "vm"} or not isinstance(images["tart"], dict) or not isinstance(images["vm"], list):
+        raise Broken("vm-images.toml must hold exactly a [tart] table and [[vm]] entries")
+    tart = images["tart"]
+    if set(tart) != TART_KEYS:
+        raise Broken("vm-images.toml: [tart] must hold exactly version, archive_sha256 and binary_sha256")
+    _field(tart, "version", str, VERSION, "tart.")
+    _field(tart, "archive_sha256", str, HEX64, "tart.")
+    _field(tart, "binary_sha256", str, HEX64, "tart.")
+    if not 1 <= len(images["vm"]) <= 16:
+        raise Broken("vm-images.toml must record from 1 to 16 VMs")
+    names = set()
+    for vm in images["vm"]:
+        if not isinstance(vm, dict) or set(vm) != VM_KEYS:
+            raise Broken("vm-images.toml: each [[vm]] must hold exactly " + ", ".join(sorted(VM_KEYS)))
+        where = f"vm {vm.get('name')!r}: "
+        _field(vm, "name", str, VM_NAME, where)
+        _field(vm, "macos", str, VERSION, where)
+        _field(vm, "build", str, BUILD, where)
+        _field(vm, "restore_image_sha256", str, HEX64, where)
+        _field(vm, "guest_python_archive_sha256", str, HEX64, where)
+        _field(vm, "guest_admin", str, ACCOUNT, where)
+        _field(vm, "guest_user", str, ACCOUNT, where)
+        _field(vm, "guest_base", str, GUEST_PATH, where)
+        _field(vm, "guest_python", str, GUEST_PATH, where)
+        _field(vm, "guest_python_version", str, VERSION, where)
+        for key, low, high in (("disk_gb", 30, 4096), ("cpu", 1, 64), ("memory_mb", 4096, 1024 * 1024)):
+            if not low <= _field(vm, key, int, where=where) <= high:
+                raise Broken(f"vm-images.toml: {where}{key} is outside {low} to {high}")
+        if vm["guest_admin"] == vm["guest_user"]:
+            raise Broken(f"vm-images.toml: {where}the guest admin and the test account must differ")
+        if ".." in vm["guest_base"].split("/") or ".." in vm["guest_python"].split("/"):
+            raise Broken(f"vm-images.toml: {where}a guest path holds ..")
+        if vm["name"] in names:
+            raise Broken(f"vm-images.toml: the VM {vm['name']} is recorded twice")
+        names.add(vm["name"])
+    return images
+
+
+def vm_record(images, name):
+    """The recorded VM named name; with no name, the only one recorded."""
+    if name is None:
+        if len(images["vm"]) != 1:
+            raise Refused("vm-images.toml records more than one VM; name one with --vm")
+        return images["vm"][0]
+    for vm in images["vm"]:
+        if vm["name"] == name:
+            return vm
+    raise Refused(f"the VM {name!r} is not recorded in vm-images.toml")
+
+
+def check_tart(tart, images):
+    """Refuses a Tart whose binary or version is not the pinned one, before any other Tart answer is trusted."""
+    pinned = images["tart"]
+    try:
+        binary = pathlib.Path(tart).resolve(strict=True)
+    except OSError:
+        raise Refused(f"no Tart at {tart}") from None
+    if sha256_file(binary, MAX_TART) != pinned["binary_sha256"]:
+        raise Refused(f"the Tart at {tart} is not the pinned build: its SHA-256 differs from vm-images.toml")
+    code, out = run([binary, "--version"])
+    said = out.decode("utf-8", "replace").strip()
+    if code != 0 or said != pinned["version"]:
+        raise Refused(f"the Tart at {tart} answers version {said[:40]!r}; only {pinned['version']} is pinned")
+    return binary
+
+
+def tart_json(tart, args, seconds=TART_SECONDS):
+    code, out = run([tart, *args], MAX_ANSWER, seconds)
+    if code != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise Broken(f"tart {args[0]} did not answer JSON") from None
+
+
+def vm_state(tart, name):
+    """"running", "stopped" or another state Tart names, or None when Tart lists no VM of that name."""
+    listed = tart_json(tart, ["list", "--format", "json"])
+    if not isinstance(listed, list):
+        raise Broken("tart list did not answer a list")
+    for entry in listed:
+        if isinstance(entry, dict) and entry.get("Name") == name and entry.get("Source") == "local":
+            state = entry.get("State")
+            if not isinstance(state, str):
+                raise Broken(f"tart list gave no state for {name}")
+            return state
+    return None
+
+
+def vm_ip(tart, name, wait=0):
+    args = ["ip", name] + (["--wait", str(wait)] if wait else [])
+    code, out = run([tart, *args], MAX_ANSWER, wait + TART_SECONDS)
+    ip = out.decode("ascii", "replace").strip()
+    if code != 0 or not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", ip):
+        raise Refused(f"tart gave no address for {name}; is it running?")
+    return ip
+
+
+def stop_vm(tart, name):
+    """Stops the VM and says whether Tart then lists it as stopped."""
+    try:
+        run([tart, "stop", name, "--timeout", "30"], MAX_ANSWER, 90)
+    except Broken:
+        pass  # the state below decides
+    return vm_state(tart, name) == "stopped"
+
+
+def ssh_options(key, state_dir, vm_name, accept_new=False):
+    return ["-F", "/dev/null", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={CONNECT_SECONDS}", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+            "-o", f"HostKeyAlias={vm_name}", "-o", f"UserKnownHostsFile={pathlib.Path(state_dir) / 'known_hosts'}",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", f"StrictHostKeyChecking={'accept-new' if accept_new else 'yes'}",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "LogLevel=ERROR"]
+
+
+def ssh_argv(ssh, key, state_dir, vm_name, user, ip, command, accept_new=False, tty=False):
+    return [ssh, *ssh_options(key, state_dir, vm_name, accept_new), *(["-tt"] if tty else []),
+            f"{user}@{ip}", command]
+
+
+def scp_argv(scp, key, state_dir, vm_name, source, target, accept_new=False):
+    return [scp, "-q", *ssh_options(key, state_dir, vm_name, accept_new), str(source), str(target)]
+
+
+def state_folder(path):
+    """The harness's own state folder: made private if missing, refused if it is a link or not a folder."""
+    path = pathlib.Path(path)
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = os.lstat(path)
+    except OSError as error:
+        raise Broken(f"the state folder {path} cannot be made: {error.strerror}") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise Broken(f"the state folder {path} is not a folder")
+    return path
+
+
+def provenance_path(state_dir, name):
+    return pathlib.Path(state_dir) / f"{name}.provenance.json"
+
+
+def read_provenance(state_dir, name):
+    """The VM's provenance record, or None when there is none."""
+    path = provenance_path(state_dir, name)
+    try:
+        text = BR.read_text(str(path), MAX_ANSWER)
+    except BR.Unreadable:
+        if not os.path.lexists(path):
+            return None
+        raise Broken(f"the provenance record {path} cannot be read") from None
+    try:
+        record = json.loads(text)
+    except ValueError:
+        raise Broken(f"the provenance record {path} is not JSON") from None
+    if not isinstance(record, dict) or not isinstance(record.get("restore_image_sha256"), str):
+        raise Broken(f"the provenance record {path} has no restore image hash")
+    return record
+
+
+def write_provenance(state_dir, name, restore_sha, how):
+    """Writes the record beside its final name, then renames it into place."""
+    path = provenance_path(state_dir, name)
+    temporary = path.with_name(path.name + ".partial")
+    record = {"vm": name, "restore_image_sha256": restore_sha, "how": how, "recorded_at": ct_now()}
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(record, indent=1) + "\n")
+        os.replace(temporary, path)
+    except OSError as error:
+        raise Broken(f"the provenance record {path} cannot be written: {error.strerror}") from None
+    return record

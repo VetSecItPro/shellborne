@@ -1,0 +1,5 @@
+# Borrowed Macs where destructive suites may run outside V1 (Plan-Step: P0.14.9). Read by whoami-check --guard.
+#
+# One entry per line: the SHA-256, in lowercase hex, of "shellborne-borrowed-mac:" followed by the Mac's host UUID
+# in uppercase, then two spaces, "# " and a label. The host UUID itself is never written here. Blank lines and lines
+# starting with # are ignored. The development host is never listed.

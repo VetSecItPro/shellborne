@@ -17,11 +17,24 @@ Without --guard this answers whether the account is ready, from any account, as 
 every destructive, soak or exhaustion suite calls before it starts, also refuses (exit 1) unless the process runs as
 that account: the real and the effective uid must both be that account's, found in the user database.
 
+--guard also refuses (exit 1) unless the Mac it runs on is a place destructive suites may run (Plan-Step: P0.14.9):
+a Virtualization-framework guest such as V1, where the kernel answers kern.hv_vmm_present 1 and an hw.model starting
+VirtualMac, or a recorded borrowed Mac, whose host UUID, salted and hashed, is listed in tools/harness/borrowed-macs.
+Answers that disagree are refused, since where it runs is then not sure; answers that cannot be read are broken. The
+guard reads the kernel in its own process, through sysctlbyname and gethostuuid, so no PATH entry, environment
+variable or file a suite writes changes the answer. --machine-file (a JSON object with hv_vmm_present, hw_model and
+host_uuid) and --borrowed-file are stand-ins for tests, as --name-file is; run-suite calls the guard with neither.
+Stated limit: any Virtualization-framework macOS guest passes, not only V1, and the check guards against starting a
+suite in the wrong place by mistake, not against a hostile suite that skips the guard.
+
 An interrupt, a termination request or a hangup while a lookup runs ends that lookup's whole group, as its 30-second
 limit does, and the check exits 2 naming the signal: a check that did not finish never answers 0 or 1.
 """
 import argparse
+import ctypes
 import errno
+import hashlib
+import json
 import os
 import pathlib
 import pwd
@@ -34,6 +47,7 @@ import time
 
 NAME = re.compile(r"[a-z_][a-z0-9_]{0,30}")
 DEFAULT_NAMES = pathlib.Path(__file__).resolve().parent / "test-user"
+DEFAULT_BORROWED = pathlib.Path(__file__).resolve().parent / "borrowed-macs"
 
 
 def say(line):
@@ -43,17 +57,22 @@ def say(line):
 MAX_NAME_FILE = 64  # the longest name NAME allows is 31 characters, plus its newline
 
 
-def account_name(path):
-    """The one account name the file holds, read as at most MAX_NAME_FILE + 1 bytes, so a file that is longer, or a
-    pipe that never ends, is refused without reading the rest."""
+def read_small(path, cap, label):
+    """At most cap + 1 bytes of a regular file reached without a link, so a file that is longer, or a pipe that never
+    ends, is refused without reading the rest."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)  # a pipe or a link never holds the check
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise ValueError(f"the name file {path} is not a regular file")
-            data = handle.read(MAX_NAME_FILE + 1)
+                raise ValueError(f"{label} {path} is not a regular file")
+            return handle.read(cap + 1)
     except OSError as error:
-        raise ValueError(f"cannot read the name file {path}: {error.strerror}") from None
+        raise ValueError(f"cannot read {label} {path}: {error.strerror}") from None
+
+
+def account_name(path):
+    """The one account name the file holds, read as at most MAX_NAME_FILE + 1 bytes."""
+    data = read_small(path, MAX_NAME_FILE, "the name file")
     if len(data) > MAX_NAME_FILE:
         raise ValueError(f"the name file {path} is longer than any account name")
     try:
@@ -64,6 +83,132 @@ def account_name(path):
     if len(lines) != 2 or lines[1] != "" or not NAME.fullmatch(lines[0]):
         raise ValueError(f"the name file {path} must hold one lowercase account name and a newline")
     return lines[0]
+
+
+MAX_MACHINE_FILE = 4096
+MAX_BORROWED_FILE = 64 * 1024
+MAX_BORROWED = 256
+MAX_MODEL = 256
+UUID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", re.ASCII)
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9,._ -]{0,63}", re.ASCII)
+BORROWED_LINE = re.compile(r"([0-9a-f]{64})  # \S.*", re.ASCII)
+GUEST_MODEL = "VirtualMac"
+BORROWED_SALT = "shellborne-borrowed-mac:"
+
+
+def kernel_machine():
+    """(kern.hv_vmm_present, hw.model, host UUID) read from the kernel in this process: no program is run and no
+    path is searched, so nothing on PATH or in the environment can answer for the kernel."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        sysctl = libc.sysctlbyname
+        sysctl.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                           ctypes.c_size_t]
+        sysctl.restype = ctypes.c_int
+        present, size = ctypes.c_int32(-1), ctypes.c_size_t(4)
+        if sysctl(b"kern.hv_vmm_present", ctypes.byref(present), ctypes.byref(size), None, 0) != 0 or size.value != 4:
+            raise ValueError("the kernel did not answer kern.hv_vmm_present")
+        model, size = ctypes.create_string_buffer(MAX_MODEL), ctypes.c_size_t(MAX_MODEL)
+        if sysctl(b"hw.model", model, ctypes.byref(size), None, 0) != 0:
+            raise ValueError("the kernel did not answer hw.model")
+        host = ctypes.create_string_buffer(16)
+
+        class Timespec(ctypes.Structure):
+            _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+        libc.gethostuuid.argtypes = [ctypes.c_char_p, ctypes.POINTER(Timespec)]
+        libc.gethostuuid.restype = ctypes.c_int
+        if libc.gethostuuid(host, ctypes.byref(Timespec(5, 0))) != 0:
+            raise ValueError("the kernel did not answer the host UUID")
+    except (OSError, AttributeError) as error:
+        raise ValueError(f"cannot ask the kernel where this runs: {error}") from None
+    raw = host.raw
+    text = "-".join((raw[:4].hex(), raw[4:6].hex(), raw[6:8].hex(), raw[8:10].hex(), raw[10:16].hex()))
+    try:
+        hw_model = model.value.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("the kernel's hw.model is not ASCII") from None
+    return checked_machine(present.value, hw_model, text)
+
+
+def checked_machine(present, model, host):
+    """The three answers, each of its type and shape, else ValueError."""
+    if not isinstance(present, int) or isinstance(present, bool) or present not in (0, 1):
+        raise ValueError("kern.hv_vmm_present is not 0 or 1")
+    if not isinstance(model, str) or not MODEL.fullmatch(model):
+        raise ValueError("hw.model is not a model name")
+    if not isinstance(host, str) or not UUID.fullmatch(host):
+        raise ValueError("the host UUID is not a UUID")
+    return present, model, host.upper()
+
+
+def unique_keys(pairs):
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"the key {key[:32]!r} appears twice")
+        found[key] = value
+    return found
+
+
+def file_machine(path):
+    """The stand-in answers from a machine file, for tests: exactly hv_vmm_present, hw_model and host_uuid."""
+    data = read_small(path, MAX_MACHINE_FILE, "the machine file")
+    if len(data) > MAX_MACHINE_FILE:
+        raise ValueError(f"the machine file {path} is longer than {MAX_MACHINE_FILE} bytes")
+    try:
+        answers = json.loads(data.decode("utf-8"), object_pairs_hook=unique_keys)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError(f"the machine file {path} is not JSON: {error}") from None
+    if not isinstance(answers, dict) or set(answers) != {"hv_vmm_present", "hw_model", "host_uuid"}:
+        raise ValueError(f"the machine file {path} must hold exactly hv_vmm_present, hw_model and host_uuid")
+    return checked_machine(answers["hv_vmm_present"], answers["hw_model"], answers["host_uuid"])
+
+
+def borrowed_hashes(path):
+    """The salted host UUID hashes of the recorded borrowed Macs; a malformed list is broken, never empty."""
+    data = read_small(path, MAX_BORROWED_FILE, "the borrowed list")
+    if len(data) > MAX_BORROWED_FILE:
+        raise ValueError(f"the borrowed list {path} is longer than {MAX_BORROWED_FILE} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"the borrowed list {path} is not UTF-8") from None
+    found = set()
+    for number, line in enumerate(text.split("\n"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        entry = BORROWED_LINE.fullmatch(line)
+        if not entry:
+            raise ValueError(f"the borrowed list {path} line {number} is not a hash, two spaces and a # label")
+        found.add(entry.group(1))
+        if len(found) > MAX_BORROWED:
+            raise ValueError(f"the borrowed list {path} names more than {MAX_BORROWED} Macs")
+    return found
+
+
+def place(args):
+    """(exit status, line): 0 when this is a guest or a recorded borrowed Mac, 1 when it is refused, 2 when the
+    answers cannot be read."""
+    try:
+        present, model, host = file_machine(args.machine_file) if args.machine_file else kernel_machine()
+    except ValueError as error:
+        return 2, f"broken: cannot tell where this runs: {error}"
+    seen = f"kern.hv_vmm_present {present}, hw.model {model}"
+    guest_model = model.startswith(GUEST_MODEL)
+    if present == 1 and guest_model:
+        return 0, f"inside a virtual machine ({seen})"
+    if present != int(guest_model):
+        return 1, (f"refused: the kernel's answers disagree ({seen}), so where this runs is not sure; "
+                   "destructive suites start only inside V1 or on a recorded borrowed Mac")
+    try:
+        borrowed = borrowed_hashes(pathlib.Path(args.borrowed_file))
+    except ValueError as error:
+        return 2, f"broken: {error}"
+    if hashlib.sha256(f"{BORROWED_SALT}{host}".encode("ascii")).hexdigest() in borrowed:
+        return 0, f"on a recorded borrowed Mac ({seen})"
+    return 1, (f"refused: this Mac is not V1 or a recorded borrowed Mac ({seen}); destructive suites never start "
+               "on the host, even as the test account")
 
 
 STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -161,6 +306,8 @@ def check(argv):
     parser.add_argument("--name-file", default=str(DEFAULT_NAMES))
     parser.add_argument("--dscl", default="/usr/bin/dscl")
     parser.add_argument("--dseditgroup", default="/usr/sbin/dseditgroup")
+    parser.add_argument("--machine-file")
+    parser.add_argument("--borrowed-file", default=str(DEFAULT_BORROWED))
     args = parser.parse_args(argv)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # an ignored SIGCHLD would let the kernel collect lookups early
     for signum in STOPS:
@@ -202,7 +349,11 @@ def check(argv):
             say(f"refused: the effective uid {os.geteuid()} is not the test account's {wanted}; "
                 "elevated runs are refused")
             return 1
-        say(f"{name} exists, is a standard account, and is the account running this")
+        code, line = place(args)
+        if code != 0:
+            say(line)
+            return code
+        say(f"{name} exists, is a standard account, and is the account running this, {line}")
         return 0
     say(f"{name} exists and is a standard account")
     return 0

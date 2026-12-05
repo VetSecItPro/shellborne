@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""vm-run: runs one destructive suite inside a recorded VM as the guest test account, brings its results and log
+back to the host, and stops the VM (Plan-Step: P0.14.8).
+
+Usage: vm-run --vm <name> --build <folder> --suite <path in the build> --kind kill|soak|fuzz|sanitizer|exhaustion
+              --out <new folder> [--cap-seconds <s>] [--results-cap-mib <n>] [--key <file>]
+              [--images <file>] [--tart <file>] [--state-dir <folder>] [--ssh <file>] [--scp <file>]
+
+A run names one suite: a regular executable file inside the build, given as a plain relative path, reached without a
+link. A run naming no suite, an unknown kind, a VM vm-images.toml does not record, a suite outside the build, an
+existing --out folder or a Tart that is not the pinned one is refused before anything runs.
+
+Then vm-run starts the VM if it is stopped, packs the build (at most 4 GiB and 200,000 entries), copies it into a
+fresh private folder under the guest test account's home, and runs
+  <guest python> -I tools/harness/run-suite --kind <kind> -- <suite>
+from the build, as the guest test account, with SHELLBORNE_OUT naming the run's out folder and the suite's output
+going to out/suite.log. run-suite's guard checks the account and the place again inside the guest. Every login is
+the test account with its own key, never the guest admin, and every argument that reaches the guest shell is
+quoted. The suite has a hard cap (--cap-seconds, default 1800, at most 86400): past it the run is recorded as timed
+out, what the out folder holds by then is fetched, and the VM is stopped, which ends the suite.
+
+The out folder comes back as one tar stream read through a byte cap (--results-cap-mib, default 64) and unpacked on
+the host only if every entry is a plain file or folder under out/, at most 4,096 entries; a link, a device, a path
+that leaves out/ or a stream past the cap is refused and nothing of it is unpacked. The run's guest folder is then
+removed and the VM stopped, and <out>/run.json records the VM, suite, kind, outcome (passed, failed, timed out,
+refused or broken), the suite's exit status, the seconds it ran, the cap, the bytes fetched and whether the VM was
+seen stopped.
+
+Exit 0: the suite passed. Exit 1: refused, failed or timed out, each named. Exit 2: broken.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import io
+import json
+import math
+import os
+import pathlib
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+KINDS = ("kill", "soak", "fuzz", "sanitizer", "exhaustion")
+SUITE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*", re.ASCII)
+MAX_CAP_SECONDS = 86400
+MAX_BUILD_BYTES = 4 * 1024 * 1024 * 1024
+MAX_BUILD_ENTRIES = 200000
+MAX_RESULT_ENTRIES = 4096
+MAX_RESULTS_MIB = 1024
+COPY_SECONDS = 900
+START_SECONDS = 180
+FETCH_SECONDS = 120
+
+
+def say(line):
+    print(f"vm-run: {line}", flush=True)
+
+
+class Outcome(Exception):
+    """Ends a run after the VM was touched, with its outcome and exit status."""
+
+    def __init__(self, outcome, code, line):
+        super().__init__(line)
+        self.outcome, self.code = outcome, code
+
+
+def load_common():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("vm_common", str(HERE / "vm-common"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def cap_seconds(text):
+    value = float(text)
+    if not math.isfinite(value) or not 1 <= value <= MAX_CAP_SECONDS:
+        raise argparse.ArgumentTypeError(f"the cap must be from 1 to {MAX_CAP_SECONDS} seconds")
+    return value
+
+
+def results_mib(text):
+    value = int(text)
+    if not 1 <= value <= MAX_RESULTS_MIB:
+        raise argparse.ArgumentTypeError(f"the results cap must be from 1 to {MAX_RESULTS_MIB} MiB")
+    return value
+
+
+def suite_file(vmc, build, suite):
+    """The suite's path inside the build: a plain relative path whose every part is a real name, each folder on the
+    way a real folder and the file a regular executable file, none of them a link."""
+    if not suite or not SUITE.fullmatch(suite) or any(part in (".", "..") for part in suite.split("/")):
+        raise vmc.Refused(f"the suite {suite!r} is not a plain relative path inside the build")
+    path = build
+    for part in suite.split("/"):
+        path = path / part
+        try:
+            info = os.lstat(path)
+        except OSError:
+            raise vmc.Refused(f"the suite {suite} does not exist in the build") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise vmc.Refused(f"the suite {suite} is reached through a link")
+    if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o100:
+        raise vmc.Refused(f"the suite {suite} is not an executable file")
+    return path
+
+
+def pack_build(vmc, build, target):
+    """Packs the build into a tar file, refusing it past MAX_BUILD_BYTES or MAX_BUILD_ENTRIES."""
+    count, size = 0, 0
+
+    def keep(info):
+        nonlocal count, size
+        count += 1
+        size += info.size
+        if count > MAX_BUILD_ENTRIES or size > MAX_BUILD_BYTES:
+            raise vmc.Refused(f"the build is larger than {MAX_BUILD_BYTES} bytes or {MAX_BUILD_ENTRIES} entries")
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        return info
+
+    try:
+        with tarfile.open(target, "w", format=tarfile.PAX_FORMAT) as archive:
+            archive.add(build, arcname=".", recursive=True, filter=keep)
+    except OSError as error:
+        raise vmc.Broken(f"the build cannot be packed: {error.strerror}") from None
+
+
+def unpack_results(vmc, data, out):
+    """Unpacks the fetched out/ stream into out only when every entry is a plain file or folder under out/."""
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:")
+        members = archive.getmembers()
+    except tarfile.TarError as error:
+        raise vmc.Broken(f"the results are not a tar stream: {error}") from None
+    if len(members) > MAX_RESULT_ENTRIES:
+        raise Outcome("refused", 1, f"the results hold more than {MAX_RESULT_ENTRIES} entries")
+    for member in members:
+        name = member.name
+        parts = pathlib.PurePosixPath(name).parts
+        if (name.startswith("/") or ".." in parts or not parts or parts[0] != "out"
+                or not (member.isfile() or member.isdir())):
+            raise Outcome("refused", 1, f"the results hold {name[:80]!r}, which is not a plain file or folder "
+                                        "under out/; nothing was unpacked")
+    try:
+        archive.extractall(out, filter="data")
+    except (tarfile.TarError, OSError) as error:
+        raise vmc.Broken(f"the results cannot be unpacked: {error}") from None
+
+
+class Run:
+    def __init__(self, vmc, args, vm, tart):
+        self.vmc, self.args, self.vm, self.tart = vmc, args, vm, tart
+        self.ip = None
+        self.started_vm = None
+        self.guest_dir = f"{vm['guest_base'].rstrip('/')}/sb-run-{secrets.token_hex(8)}"
+        self.record = {"vm": vm["name"], "suite": args.suite, "kind": args.kind, "outcome": "broken", "exit": None,
+                       "seconds": None, "cap_seconds": args.cap_seconds, "results_bytes": 0, "stopped": False}
+
+    def ssh(self, command, seconds, cap=None):
+        argv = self.vmc.ssh_argv(self.args.ssh, self.args.key, self.args.state_dir, self.vm["name"],
+                                 self.vm["guest_user"], self.ip, command)
+        return self.vmc.run(argv, cap or self.vmc.MAX_ANSWER, seconds)
+
+    def start(self):
+        """Starts the VM when it is stopped, then waits a bounded time for its address and a login."""
+        state = self.vmc.vm_state(self.tart, self.vm["name"])
+        if state is None:
+            raise self.vmc.Refused(f"the VM {self.vm['name']} does not exist")
+        if state != "running":
+            say(f"starting {self.vm['name']}")
+            self.started_vm = subprocess.Popen([str(self.tart), "run", "--no-graphics", self.vm["name"]],
+                                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + START_SECONDS
+        self.ip = self.vmc.vm_ip(self.tart, self.vm["name"], wait=60)
+        while True:
+            try:
+                code, _ = self.ssh("/usr/bin/true", 20)
+            except self.vmc.Broken:
+                code = None
+            if code == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise self.vmc.Broken(f"cannot log in to {self.vm['name']} as {self.vm['guest_user']} within "
+                                      f"{START_SECONDS} seconds (ssh answered {code})")
+            time.sleep(2)
+
+    def copy_in(self, packed):
+        q = shlex.quote(self.guest_dir)
+        code, _ = self.ssh(f"/bin/mkdir -m 700 {q} {q}/build {q}/out", 60)
+        if code != 0:
+            raise self.vmc.Broken(f"cannot make the run's folder in the guest (ssh answered {code})")
+        target = f"{self.vm['guest_user']}@{self.ip}:{self.guest_dir}/build.tar"
+        argv = self.vmc.scp_argv(self.args.scp, self.args.key, self.args.state_dir, self.vm["name"], packed, target)
+        code, _ = self.vmc.run(argv, self.vmc.MAX_ANSWER, COPY_SECONDS)
+        if code != 0:
+            raise self.vmc.Broken(f"cannot copy the build into the guest (scp answered {code})")
+        code, _ = self.ssh(f"/usr/bin/tar -xf {q}/build.tar -C {q}/build && /bin/rm {q}/build.tar", COPY_SECONDS)
+        if code != 0:
+            raise self.vmc.Broken(f"cannot unpack the build in the guest (ssh answered {code})")
+
+    def suite(self):
+        """Runs the suite under its cap; returns its exit status, or None when it overran."""
+        q = shlex.quote(self.guest_dir)
+        command = (f"cd {q}/build && SHELLBORNE_OUT={q}/out {shlex.quote(self.vm['guest_python'])} -I "
+                   f"tools/harness/run-suite --kind {shlex.quote(self.args.kind)} -- "
+                   f"{q}/build/{shlex.quote(self.args.suite)} >{q}/out/suite.log 2>&1")
+        started = time.monotonic()
+        try:
+            code, _ = self.ssh(command, self.args.cap_seconds)
+        except self.vmc.Broken:
+            self.record["seconds"] = round(time.monotonic() - started, 1)
+            if time.monotonic() - started >= self.args.cap_seconds:
+                return None
+            raise
+        self.record["seconds"] = round(time.monotonic() - started, 1)
+        return code
+
+    def fetch(self, out):
+        """Brings out/ back through the byte cap and unpacks it into the host's out folder."""
+        cap = self.args.results_cap_mib * 1024 * 1024
+        q = shlex.quote(self.guest_dir)
+        try:
+            code, data = self.ssh(f"COPYFILE_DISABLE=1 /usr/bin/tar -cf - -C {q} out", FETCH_SECONDS, cap)
+        except self.vmc.Broken as error:
+            if "more than" in str(error):
+                raise Outcome("refused", 1, f"the results are larger than the {self.args.results_cap_mib} MiB "
+                                            "cap; nothing was unpacked") from None
+            raise
+        if code != 0:
+            raise self.vmc.Broken(f"cannot fetch the results (ssh answered {code})")
+        self.record["results_bytes"] = len(data)
+        unpack_results(self.vmc, data, out)
+
+    def stop(self):
+        """Removes the run's guest folder when the guest still answers, stops the VM, and collects a tart run this
+        tool started."""
+        if self.ip is not None:
+            try:
+                self.ssh(f"/bin/rm -rf {shlex.quote(self.guest_dir)}", 60)
+            except self.vmc.Broken:
+                say("the run's guest folder could not be removed; stopping the VM anyway")
+        try:
+            self.record["stopped"] = self.vmc.stop_vm(self.tart, self.vm["name"])
+        except self.vmc.Broken as error:
+            say(f"the VM's state after stopping could not be read: {error}")
+        if self.started_vm is not None:
+            try:
+                self.started_vm.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.started_vm.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    self.started_vm.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    def go(self, build, out):
+        vmc = self.vmc
+        line = None
+        workspace = pathlib.Path(tempfile.mkdtemp(prefix="vm-run-"))
+        try:
+            packed = workspace / "build.tar"
+            pack_build(vmc, build, packed)
+            try:
+                self.start()
+                self.copy_in(packed)
+                code = self.suite()
+                self.record["exit"] = code
+                if code is None:
+                    self.record["outcome"] = "timed out"
+                    line = f"timed out: the suite ran past its {self.args.cap_seconds:g} second cap and was stopped"
+                    try:
+                        self.fetch(out)
+                    except (Outcome, vmc.Broken) as error:
+                        line += f"; what it left could not be fetched: {error}"
+                else:
+                    self.fetch(out)
+                    if code == 0:
+                        self.record["outcome"] = "passed"
+                        line = "passed"
+                    else:
+                        self.record["outcome"] = "failed"
+                        line = f"failed: the suite exited {code}"
+            except Outcome as ended:
+                self.record["outcome"] = ended.outcome
+                line = f"{ended.outcome}: {ended}"
+            finally:
+                self.stop()
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
+        return line
+
+    def write_record(self, out):
+        try:
+            (out / "run.json").write_text(json.dumps(self.record, indent=1) + "\n")
+        except OSError as error:
+            say(f"the run record could not be written: {error.strerror}")
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="vm-run")
+    parser.add_argument("--vm", required=True)
+    parser.add_argument("--build", required=True)
+    parser.add_argument("--suite")
+    parser.add_argument("--kind", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--cap-seconds", type=cap_seconds, default=1800.0)
+    parser.add_argument("--results-cap-mib", type=results_mib, default=64)
+    parser.add_argument("--key")
+    parser.add_argument("--images")
+    parser.add_argument("--tart")
+    parser.add_argument("--state-dir")
+    parser.add_argument("--ssh")
+    parser.add_argument("--scp")
+    args = parser.parse_args(argv)
+    if not args.suite:
+        say("refused: a run names one suite with --suite; nothing ran")
+        return 1
+    if args.kind not in KINDS:
+        say(f"refused: {args.kind!r} is not a destructive kind; the kinds are {', '.join(KINDS)}")
+        return 1
+    try:
+        vmc = load_common()
+    except Exception as error:  # a helper that cannot load is broken, never a traceback
+        say(f"broken: cannot load vm-common: {error}")
+        return 2
+    args.ssh = args.ssh or vmc.SSH
+    args.scp = args.scp or vmc.SCP
+    args.key = args.key or str(vmc.DEFAULT_SBTEST_KEY)
+    out = pathlib.Path(args.out).absolute()
+    try:
+        images = vmc.load_images(args.images or vmc.IMAGES)
+        vm = vmc.vm_record(images, args.vm)
+        build = pathlib.Path(args.build).absolute()
+        if not build.is_dir() or build.is_symlink():
+            raise vmc.Refused(f"the build {build} is not a folder")
+        suite_file(vmc, build, args.suite)
+        if os.path.lexists(out):
+            raise vmc.Refused(f"the out folder {out} already exists; each run writes a new one")
+        if not pathlib.Path(args.key).is_file():
+            raise vmc.Refused(f"no key for {vm['guest_user']} at {args.key}; vm-provision --verify names the "
+                              "one-time step that installs it")
+        args.state_dir = str(vmc.state_folder(args.state_dir or vmc.DEFAULT_STATE))
+        tart = vmc.check_tart(args.tart or str(vmc.DEFAULT_TART), images)
+        out.mkdir(mode=0o700, parents=True)
+    except vmc.Refused as error:
+        say(f"refused: {error}")
+        return 1
+    except (vmc.Broken, OSError) as error:
+        say(f"broken: {error}")
+        return 2
+    run = Run(vmc, args, vm, tart)
+    try:
+        line = run.go(build, out)
+    except vmc.Refused as error:
+        run.record["outcome"] = "refused"
+        line = f"refused: {error}"
+    except vmc.Broken as error:
+        run.record["outcome"] = "broken"
+        line = f"broken: {error}"
+    run.write_record(out)
+    stopped = "stopped" if run.record["stopped"] else "NOT seen stopped"
+    say(f"{line}; {vm['name']} {stopped}; results and log in {out}")
+    if not run.record["stopped"]:
+        return 2
+    return {"passed": 0, "broken": 2}.get(run.record["outcome"], 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

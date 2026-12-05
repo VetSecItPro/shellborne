@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""run-suite: starts a kill, soak or exhaustion suite only as the dedicated test account (plan step P0.14.2).
+"""run-suite: starts a destructive suite only as the dedicated test account, and only inside V1 or on a recorded
+borrowed Mac (plan steps P0.14.2 and P0.14.9).
 
-Usage: run-suite --kind kill|soak|exhaustion -- <command> [args...]
+Usage: run-suite --kind kill|soak|fuzz|sanitizer|exhaustion -- <command> [args...]
 
 Destructive suites start through run-suite. It runs whoami-check --guard beside this file first, reading the guard's
 answer through tools/gates/bounded-read's run_capped: at most 64 KiB of output within 60 seconds, the guard in a
 session of its own whose whole group is ended past either limit. Only when the process runs as the dedicated test
-account (exit 0) does it replace itself with the command; otherwise it relays whoami-check's refusal, naming the
-account it runs as, and exits 1. A guard whose answer cannot be read (too much output, no answer in time, or a
-guard that cannot run) or that answers anything but 0 or 1 is broken, exit 2, and the suite does not start.
+account, on a Mac where destructive suites may run (exit 0), does it replace itself with the command; otherwise it
+relays whoami-check's refusal, naming the account or the Mac, and exits 1. A guard whose answer cannot be read (too
+much output, no answer in time, or a guard that cannot run) or that answers anything but 0 or 1 is broken, exit 2,
+and the suite does not start. It calls the guard with fixed arguments, so a suite cannot hand it a stand-in.
 
 Each run gets a session of its own: 16 bytes from the system's random source, written as 32 lowercase hex characters
 and handed to the command as SHELLBORNE_SESSION, replacing any value run-suite inherited, so two runs never share
@@ -24,7 +26,7 @@ import pathlib
 import secrets
 import sys
 
-KINDS = ("kill", "soak", "exhaustion")
+KINDS = ("kill", "soak", "fuzz", "sanitizer", "exhaustion")
 HERE = pathlib.Path(__file__).resolve().parent
 GUARD = HERE / "whoami-check"
 BOUNDED_READ = HERE.parent / "gates" / "bounded-read"
@@ -43,7 +45,7 @@ def bounded_reader():
 
 def main(argv):
     if len(argv) < 4 or argv[0] != "--kind" or argv[2] != "--":
-        print("usage: run-suite --kind kill|soak|exhaustion -- <command> [args...]", file=sys.stderr)
+        print(f"usage: run-suite --kind {'|'.join(KINDS)} -- <command> [args...]", file=sys.stderr)
         return 2
     kind, command = argv[1], argv[3:]
     if kind not in KINDS:
@@ -61,7 +63,8 @@ def main(argv):
         return 2
     said = out.decode("utf-8", "replace").strip()
     if code == 1:
-        print(f"run-suite: refused: the {kind} suite starts only as the test account. {said}")
+        print(f"run-suite: refused: the {kind} suite starts only as the test account, inside V1 or on a recorded "
+              f"borrowed Mac. {said}")
         return 1
     if code != 0:
         print(f"run-suite: broken: the account guard answered {code}: {said}", file=sys.stderr)
