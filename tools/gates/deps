@@ -39,6 +39,9 @@ Usage: deps [--tables-from <ref>] <repo>
         ship-license-text and link-unchanged-source; anything else needs ship-license-text. The codes of every
         term of an OR or AND expression are all needed.
     Every LGPL fails, whatever its kind and however it would be linked, except a surface package an exception names.
+    SPDX operators are upper case: a license expression anywhere above (a pin, a vendored folder, a surface package,
+    an exception) holding and, or or with in any other case is refused as malformed, because a lower-case operator
+    would join two terms into one unknown term and hide the duties of the second.
   - unpinned-package: a Package.resolved pin without an exact 40-hex revision, or pinned to a branch.
 
 --tables-from <ref> reads deny.toml and licenses.toml from tools/gates/ at that commit of the repository with
@@ -64,6 +67,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 READER = HERE / "repo-rules"
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 MAX_TABLE_BYTES = 256 * 1024
+CARGO_TOOL_SECONDS = 900  # each cargo-audit or cargo-deny run; one that runs longer breaks the gate
 FONT_SUFFIXES = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2")  # .ttc and .otc are collections
 OFL = "OFL-1.1"
 PIN_KINDS = {"swiftpm", "zig", "ghostty"}
@@ -184,6 +188,15 @@ def load_tables(repo, ref):
     return allow, deny_text, pins, vendored, surface, exceptions
 
 
+OPERATORS = frozenset({"AND", "OR", "WITH"})
+MALFORMED = "malformed: SPDX operators AND, OR and WITH are upper case"
+
+
+def malformed(license):
+    """True when the expression holds an SPDX operator word in any case but upper."""
+    return any(word.upper() in OPERATORS and word not in OPERATORS for word in re.split(r"[\s()]+", license))
+
+
 # The only exception clause that lets a GPL term be named: the Bison parser skeleton's, which lets the generated
 # parser be shipped under other terms. Any other GPL, with or without a WITH clause, stays refused.
 GPL_OUTPUT_EXCEPTIONS = frozenset({"BISON-EXCEPTION-2.2"})
@@ -191,7 +204,7 @@ GPL_OUTPUT_EXCEPTIONS = frozenset({"BISON-EXCEPTION-2.2"})
 
 def exception_admissible(license):
     """No exception may name AGPL, or a GPL term unless its WITH clause is one of GPL_OUTPUT_EXCEPTIONS."""
-    for term in re.split(r"\s+(?:OR|AND)\s+", license.strip()):
+    for term in re.split(r"(?i)\s+(?:OR|AND)\s+", license.strip()):
         term = term.strip("() ").upper()
         if "AGPL" in term:
             return False
@@ -208,7 +221,7 @@ def required_duties(license):
     file changes; a GPL term (admissible only with the Bison exception) the license text and the unchanged source;
     any other term the license text."""
     needed = {"ship-license-text"}
-    for term in re.split(r"\s+(?:OR|AND)\s+", license.strip()):
+    for term in re.split(r"(?i)\s+(?:OR|AND)\s+", license.strip()):
         term = term.strip("() ").upper()
         if term.startswith("LGPL"):
             needed |= {"link-unchanged-source", "publish-relink-steps"}
@@ -224,6 +237,11 @@ def check_surface(surface, exceptions, allow, findings):
     [[exception]] names it with exactly that license; an exception names one package in that library only and never
     widens the allow-list. An exception that names no listed surface package is refused, so the list cannot go stale,
     and so is one that does not list every duty its license family needs."""
+    for kind, entries in (("surface package", surface), ("exception", exceptions)):
+        for entry in entries:
+            if malformed(entry["license"]):
+                findings.append(("license", f"licenses.toml {kind} {entry['name']} ({entry['license']} is "
+                                            f"{MALFORMED})"))
     for entry in exceptions:
         if not exception_admissible(entry["license"]):
             findings.append(("license", f"licenses.toml exception {entry['name']} ({entry['license']}: no exception "
@@ -232,9 +250,12 @@ def check_surface(surface, exceptions, allow, findings):
         if lacking:
             findings.append(("license", f"licenses.toml exception {entry['name']} ({entry['license']} needs the "
                                         f"duties {', '.join(sorted(lacking))}, which it does not list)"))
-    named = {(entry["name"], entry["license"]) for entry in exceptions if exception_admissible(entry["license"])}
+    named = {(entry["name"], entry["license"]) for entry in exceptions
+             if exception_admissible(entry["license"]) and not malformed(entry["license"])}
     listed = {(entry["name"], entry["license"]) for entry in surface}
     for entry in surface:
+        if malformed(entry["license"]):
+            continue  # refused above as malformed
         if not allowed(entry["license"], allow) and (entry["name"], entry["license"]) not in named:
             findings.append(("license", f"licenses.toml surface package {entry['name']} ({entry['license']} is not on "
                                         "the allow-list and no exception names it)"))
@@ -285,6 +306,17 @@ def check_rust(rr, repo, names, deny_text, findings):
         check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings)
 
 
+def run_tool(argv, cwd, what):
+    """A cargo subcommand's completed run, under its time limit; one that cannot start or finish is broken."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL,
+                              timeout=CARGO_TOOL_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise Broken(f"{what} did not finish in {CARGO_TOOL_SECONDS} seconds")
+    except OSError as error:
+        raise Broken(f"{what} cannot run: {error.strerror}")
+
+
 def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):
     lock = repo / lock_rel
     lock_text = rr.read_source(repo, lock_rel)
@@ -292,7 +324,7 @@ def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):
     db = os.environ.get("SHELLBORNE_ADVISORY_DB")
     if db:
         audit += ["--db", db, "--no-fetch"]
-    result = subprocess.run(audit, capture_output=True, text=True, cwd=repo)
+    result = run_tool(audit, repo, "cargo audit")
     try:
         report = json.loads(result.stdout)
     except ValueError:
@@ -311,7 +343,7 @@ def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):
         for checks, kind in ((["licenses"], "license"), (["bans", "sources"], "banned-source")):
             deny = [cargo, "deny", "--format", "json", "--manifest-path", str(repo / manifest_rel),
                     "--config", str(config), "--offline", "check", *checks]
-            result = subprocess.run(deny, capture_output=True, text=True, cwd=repo)
+            result = run_tool(deny, repo, "cargo deny")
             errors = []
             for line in result.stderr.splitlines():
                 try:
@@ -347,6 +379,8 @@ def judge_pin(kind, name, revision, where, pins, allow, findings):
     listed = [entry for entry in pins if (entry["kind"], entry["name"], entry["revision"]) == (kind, name, revision)]
     if not listed:
         findings.append(("license", f"{where} (a {kind} pin licenses.toml does not list at this revision)"))
+    elif any(malformed(entry["license"]) for entry in listed):
+        findings.append(("license", f"{where} (a {kind} pin whose declared license is {MALFORMED})"))
     elif not all(allowed(entry["license"], allow) for entry in listed):
         findings.append(("license", f"{where} (a {kind} pin whose declared license is not on the allow-list)"))
 
@@ -499,6 +533,10 @@ def check_vendored(rr, repo, names, vendored, allow, findings):
         inside = [name for name in names if under(name, folder)]
         if not inside:
             continue  # nothing is vendored there in this tree, so there is nothing to judge
+        if malformed(license):
+            findings.append(("license", f"{rr.shown(folder)} (a vendored folder whose declared license is "
+                                        f"{MALFORMED})"))
+            continue
         if license != OFL and not allowed(license, allow):
             findings.append(("license", f"{rr.shown(folder)} (a vendored folder whose declared license is not on "
                                         "the allow-list)"))
