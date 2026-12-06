@@ -75,6 +75,7 @@ LINT_TIMEOUT = 300  # seconds for the whole actionlint run; WORKFLOWS_ACTIONLINT
 VERSION_TIMEOUT = 30
 MAX_LINT_BYTES = 1024 * 1024  # actionlint output kept; the rest is read and dropped
 STAGE_BUDGET_BYTES = 64 * 1024 * 1024  # all text staged for actionlint together, the config included
+PLACE = re.compile(r"(.+):([0-9]+):([0-9]+)")  # an actionlint location: path, line, column
 USES_KEY = re.compile(r"(?:^[\s?-]*|[{,\[]\s*|\?\s+)(['\"]?)uses\1(?![\w-])")
 BLOCK_SCALAR = re.compile(r"^\s*(?:-\s+)*(?:(?:\"[^\"]*\"|'[^']*'|[^\s'\"{\[][^:]*?)\s*:\s+)?[|>][-+1-9]{0,2}$")
 PLAIN = re.compile(r"[^\s,\[\]{}]+")
@@ -588,7 +589,8 @@ def lint(rr, repo, names, staging, workflows, findings):
     reported = [line for line in out.splitlines() if line.strip()]
     for line in reported:
         place = line.split(": ", 1)[0]
-        if place.split(":", 1)[0] not in staging.names:
+        located = PLACE.fullmatch(place)  # the name may itself hold colons, so line and column are read from the right
+        if not located or located.group(1) not in staging.names:
             raise Broken("actionlint named a file the gate did not hand it, so its findings cannot be placed")
         findings.append(("actionlint", rr.shown(place)))
     if cut:

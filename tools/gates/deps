@@ -459,7 +459,8 @@ def run_tool(argv, cwd, what):
     caught, previous = [], {}
 
     def note(number, frame):
-        caught.append(number)  # nothing else here: supervise polls this list, ends the group and cleans up
+        if not caught:  # one slot: later signals during shutdown are already answered by the first
+            caught.append(number)  # nothing else here: supervise polls this list, ends the group and cleans up
 
     try:
         if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
@@ -520,6 +521,8 @@ def supervise(argv, cwd, what, caught):
                 late = True
                 break
             over.wait(0.05)
+        if not late and not caught and not over.is_set() and time.monotonic() > deadline:
+            late = True  # the exit was first seen past the deadline: a late answer is not accepted
     except ChildProcessError:
         lost = True  # reaped by something outside this function: the id may be reused, so it is never signaled
     finally:
