@@ -38,6 +38,9 @@ Checks every tracked file in .github/workflows/ (.yml or .yaml) and every tracke
     there on their tree paths. So an untracked config or file in the checkout is never seen, a tracked config's
     paths: globs match however the tree was reached, and every finding names a tree path. actionlint is found on
     PATH and made absolute against the caller's working folder first, so a relative PATH entry still finds it there.
+    Each file is written to that folder as it is read and not held after its checks, and all staged text together
+    has a budget, STAGE_BUDGET_BYTES (64 MiB); a tree past it is broken. A staged file is created new and never
+    through a link, so two tree paths the file system folds into one name are broken, never one hiding the other.
 
 --tables-from <ref> reads workflows.toml from tools/gates/ at that commit of the repository, so in CI a pull
 request cannot drop its own key name. Files are listed and read through the repo-rules reader, with its caps:
@@ -71,6 +74,7 @@ ACTIONLINT = "1.7.12"
 LINT_TIMEOUT = 300  # seconds for the whole actionlint run; WORKFLOWS_ACTIONLINT_TIMEOUT can only lower it
 VERSION_TIMEOUT = 30
 MAX_LINT_BYTES = 1024 * 1024  # actionlint output kept; the rest is read and dropped
+STAGE_BUDGET_BYTES = 64 * 1024 * 1024  # all text staged for actionlint together, the config included
 USES_KEY = re.compile(r"(?:^[\s?-]*|[{,\[]\s*|\?\s+)(['\"]?)uses\1(?![\w-])")
 BLOCK_SCALAR = re.compile(r"^\s*(?:-\s+)*(?:(?:\"[^\"]*\"|'[^']*'|[^\s'\"{\[][^:]*?)\s*:\s+)?[|>][-+1-9]{0,2}$")
 PLAIN = re.compile(r"[^\s,\[\]{}]+")
@@ -460,18 +464,52 @@ def run_capped(command, timeout, cwd=None):
 CONFIG_PATH = ".github/actionlint.yaml"  # where the staged copy keeps the config it hands actionlint
 
 
-def stage(scratch, files, config):
-    """A folder for actionlint holding only the given tracked text at its tree paths, the config at CONFIG_PATH and an
-    empty .git, so actionlint takes the folder as the project and finds nothing it was not given."""
-    root = pathlib.Path(scratch).resolve() / "tree"
-    (root / ".git").mkdir(parents=True)
-    for name, text in {**files, CONFIG_PATH: config}.items():
-        target = (root / name).resolve()
-        if root not in target.parents:
-            raise Broken(f"{name} does not stay inside the tree, so it cannot be staged for actionlint")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-    return root
+class Findings(list):
+    """The refusals kept for printing, at most MAX_FINDINGS; any beyond that are counted, never held."""
+
+    def __init__(self):
+        super().__init__()
+        self.dropped = 0
+
+    def append(self, item):
+        if len(self) < MAX_FINDINGS:
+            super().append(item)
+        else:
+            self.dropped += 1
+
+
+class Staging:
+    """A folder for actionlint holding only tracked text at its tree paths, the config at CONFIG_PATH and an empty
+    .git, so actionlint takes the folder as the project and finds nothing it was not given. Each file is written as
+    soon as it is read and then let go: the gate keeps only the staged names, for placing findings, and a running
+    byte count that may not pass STAGE_BUDGET_BYTES. A file is created exclusively and never through a link, so two
+    names that one file system folds together (case, Unicode form) are broken rather than one hiding the other.
+    shown makes a name safe to print, so a name in a broken line cannot forge another line."""
+
+    def __init__(self, scratch, shown):
+        self.root = pathlib.Path(scratch).resolve() / "tree"
+        (self.root / ".git").mkdir(parents=True)
+        self.names, self.used, self.shown = set(), 0, shown
+
+    def put(self, name, text, placed=True):
+        data = text.encode("utf-8")
+        if self.used + len(data) > STAGE_BUDGET_BYTES:
+            raise Broken(f"the text staged for actionlint would pass its budget of {STAGE_BUDGET_BYTES} bytes "
+                         f"(STAGE_BUDGET_BYTES) at {self.shown(name)}")
+        target = (self.root / name).resolve()
+        if self.root not in target.parents:
+            raise Broken(f"{self.shown(name)} does not stay inside the tree, so it cannot be staged for actionlint")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handle = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(handle, "wb") as out:
+                out.write(data)
+        except OSError as error:
+            raise Broken(f"{self.shown(name)} cannot be staged for actionlint: "
+                         f"{error.strerror or type(error).__name__}")
+        self.used += len(data)
+        if placed:
+            self.names.add(name)
 
 
 def broken(message):
@@ -490,71 +528,75 @@ def main(argv):
         rr = reader()
     except Exception as error:  # a reader that cannot load is a broken check, never a pass
         return broken(f"cannot load the repo-rules reader: {type(error).__name__}")
-    findings, workflows, staged = [], [], {}
+    findings, workflows = Findings(), []
     try:
         patterns = key_patterns(table_text(repo, ref))
         prove_controls(patterns)
-        for name in rr.tracked(repo):
-            kind = selected(name)
-            if not kind:
-                continue
-            text = rr.read_source(repo, name)
-            if kind == "workflow":
-                workflows.append(name)
-            staged[name] = text
-            check_file(rr.shown(name), text, kind == "workflow", patterns, findings)
+        names = rr.tracked(repo)
+        with tempfile.TemporaryDirectory(prefix="workflows-gate-") as scratch:
+            staging = Staging(scratch, rr.shown)
+            for name in names:
+                kind = selected(name)
+                if not kind:
+                    continue
+                text = rr.read_source(repo, name)
+                if kind == "workflow":
+                    workflows.append(name)
+                check_file(rr.shown(name), text, kind == "workflow", patterns, findings)
+                staging.put(name, text)
+            if workflows:
+                lint(rr, repo, names, staging, workflows, findings)
     except (Broken, rr.Broken) as error:
         return broken(str(error))
-    if workflows:
-        tool = shutil.which("actionlint")
-        if not tool:
-            return broken(f"actionlint is not installed; install actionlint {ACTIONLINT}. This gate never passes without it.")
-        # A relative PATH entry gives a relative path, which would not resolve once the lint runs from the staged
-        # folder; anchor it to the working folder the gate was started in, for the probe and the run alike.
-        tool = os.path.abspath(tool)
-        try:
-            version = subprocess.run([tool, "-version"], capture_output=True, text=True,
-                                     timeout=VERSION_TIMEOUT).stdout.split()
-        except subprocess.TimeoutExpired:
-            return broken(f"actionlint -version timed out after {VERSION_TIMEOUT} seconds")
-        if not version or version[0] != ACTIONLINT:
-            return broken(f"actionlint {version[0] if version else 'unknown'} found, {ACTIONLINT} pinned")
-        try:
-            # actionlint reads the config of the project it finds from each file's folder, even when handed
-            # -config-file, so in the judged tree an untracked .github/actionlint.yaml left in the checkout would be
-            # read, and through a linked path a tracked config's paths: globs stop matching. It runs instead in a
-            # fresh folder holding only tracked text, with an empty .git so that folder is the project and local
-            # actions resolve; the config is the tracked one, or an empty file that ignores nothing.
-            names = set(rr.tracked(repo))
-            config = ""
-            for name in (".github/actionlint.yaml", ".github/actionlint.yml"):
-                if name in names:
-                    config = rr.read_source(repo, name)
-                    break
-            with tempfile.TemporaryDirectory(prefix="workflows-gate-") as scratch:
-                root = stage(scratch, staged, config)
-                code, out, err, cut = run_capped([tool, "-no-color", "-oneline", "-config-file", CONFIG_PATH,
-                                                  *workflows], lint_timeout(), cwd=root)
-        except (Broken, rr.Broken) as error:
-            return broken(str(error))
-        reported = [line for line in out.splitlines() if line.strip()]
-        for line in reported:
-            place = line.split(": ", 1)[0]
-            named = place.split(":", 1)[0]
-            if named not in staged:
-                return broken("actionlint named a file the gate did not hand it, so its findings cannot be placed")
-            findings.append(("actionlint", rr.shown(place)))
-        if cut:
-            print(f"workflows: actionlint output cut at {MAX_LINT_BYTES} bytes; the rest was dropped", file=sys.stderr)
-        if code not in (0, 1):
-            return broken(f"actionlint failed: {err.strip()[:300]}")
-        if code == 1 and not reported:
-            return broken(f"actionlint exited 1 with no findings: {err.strip()[:300]}")
-    for kind, where in findings[:MAX_FINDINGS]:
+    for kind, where in findings:
         print(f"workflows: refused {kind} {where}", file=sys.stderr)
-    if len(findings) > MAX_FINDINGS:
-        print(f"workflows: refused: {len(findings) - MAX_FINDINGS} more refusals not listed", file=sys.stderr)
+    if findings.dropped:
+        print(f"workflows: refused: {findings.dropped} more refusals not listed", file=sys.stderr)
     return 1 if findings else 0
+
+
+def lint(rr, repo, names, staging, workflows, findings):
+    """actionlint, at the pinned version, over the staged tree; each finding is added to findings. Raises Broken for
+    a missing or different actionlint, a run that fails, or a finding the gate cannot place."""
+    tool = shutil.which("actionlint")
+    if not tool:
+        raise Broken(f"actionlint is not installed; install actionlint {ACTIONLINT}. "
+                     "This gate never passes without it.")
+    # A relative PATH entry gives a relative path, which would not resolve once the lint runs from the staged
+    # folder; anchor it to the working folder the gate was started in, for the probe and the run alike.
+    tool = os.path.abspath(tool)
+    try:
+        version = subprocess.run([tool, "-version"], capture_output=True, text=True,
+                                 timeout=VERSION_TIMEOUT).stdout.split()
+    except subprocess.TimeoutExpired:
+        raise Broken(f"actionlint -version timed out after {VERSION_TIMEOUT} seconds")
+    if not version or version[0] != ACTIONLINT:
+        raise Broken(f"actionlint {version[0] if version else 'unknown'} found, {ACTIONLINT} pinned")
+    # actionlint reads the config of the project it finds from each file's folder, even when handed -config-file, so
+    # in the judged tree an untracked .github/actionlint.yaml left in the checkout would be read, and through a linked
+    # path a tracked config's paths: globs stop matching. It runs instead in the staged folder, which holds only
+    # tracked text and an empty .git, so that folder is the project and local actions resolve; the config is the
+    # tracked one, or an empty file that ignores nothing.
+    config = ""
+    for name in (".github/actionlint.yaml", ".github/actionlint.yml"):
+        if name in names:
+            config = rr.read_source(repo, name)
+            break
+    staging.put(CONFIG_PATH, config, placed=False)
+    code, out, err, cut = run_capped([tool, "-no-color", "-oneline", "-config-file", CONFIG_PATH, *workflows],
+                                     lint_timeout(), cwd=staging.root)
+    reported = [line for line in out.splitlines() if line.strip()]
+    for line in reported:
+        place = line.split(": ", 1)[0]
+        if place.split(":", 1)[0] not in staging.names:
+            raise Broken("actionlint named a file the gate did not hand it, so its findings cannot be placed")
+        findings.append(("actionlint", rr.shown(place)))
+    if cut:
+        print(f"workflows: actionlint output cut at {MAX_LINT_BYTES} bytes; the rest was dropped", file=sys.stderr)
+    if code not in (0, 1):
+        raise Broken(f"actionlint failed: {err.strip()[:300]}")
+    if code == 1 and not reported:
+        raise Broken(f"actionlint exited 1 with no findings: {err.strip()[:300]}")
 
 
 def entry(argv):
