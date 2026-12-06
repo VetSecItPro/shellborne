@@ -7,7 +7,8 @@ Usage: deps [--tables-from <ref>] <repo>
   - vulnerable-dependency: cargo-audit on every tracked Cargo.lock (a second workspace too, each with the Cargo.toml
     beside it; a lock with none is broken). SHELLBORNE_ADVISORY_DB names a local advisory
     database (used by tests, so they never depend on the network); otherwise the current RustSec
-    database is fetched.
+    database is fetched. Each cargo-audit and cargo-deny run has its own process group, 900 seconds and 8 MiB of
+    output; a run past either is killed with its whole group and the gate is broken.
   - license / banned-source: cargo-deny with this folder's deny.toml, never a config from the tree. A license
     refusal names the crate's name line in Cargo.lock.
   - license, for everything cargo-deny does not see, judged against the same allow-list in deny.toml and the
@@ -41,7 +42,10 @@ Usage: deps [--tables-from <ref>] <repo>
     Every LGPL fails, whatever its kind and however it would be linked, except a surface package an exception names.
     SPDX operators are upper case: a license expression anywhere above (a pin, a vendored folder, a surface package,
     an exception) holding and, or or with in any other case is refused as malformed, because a lower-case operator
-    would join two terms into one unknown term and hide the duties of the second.
+    would join two terms into one unknown term and hide the duties of the second. Every check reads an expression
+    through one tokenizer, which splits on ASCII white space (a space, tab, newline or carriage return, in any run)
+    and around each parenthesis, so a WITH joined by tabs reads like one joined by spaces. Any other character, a non-breaking space included, stays in
+    its token, and a token that is not a valid identifier makes the expression malformed too.
   - unpinned-package: a Package.resolved pin without an exact 40-hex revision, or pinned to a branch.
 
 --tables-from <ref> reads deny.toml and licenses.toml from tools/gates/ at that commit of the repository with
@@ -58,9 +62,12 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -68,6 +75,7 @@ READER = HERE / "repo-rules"
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 MAX_TABLE_BYTES = 256 * 1024
 CARGO_TOOL_SECONDS = 900  # each cargo-audit or cargo-deny run; one that runs longer breaks the gate
+CARGO_OUTPUT_BYTES = 8 * 1024 * 1024  # stdout and stderr of one cargo run together; more breaks the gate
 FONT_SUFFIXES = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2")  # .ttc and .otc are collections
 OFL = "OFL-1.1"
 PIN_KINDS = {"swiftpm", "zig", "ghostty"}
@@ -189,12 +197,31 @@ def load_tables(repo, ref):
 
 
 OPERATORS = frozenset({"AND", "OR", "WITH"})
-MALFORMED = "malformed: SPDX operators AND, OR and WITH are upper case"
+MALFORMED = ("malformed: SPDX operators AND, OR and WITH are upper case, and an identifier is letters, digits, '.', "
+             "'-' and ':' with an optional final '+'")
+# The white space an SPDX expression may use between tokens: ASCII only. A non-breaking space or any other Unicode
+# space is not a separator, so it stays inside its token, and that token is not a valid identifier.
+SPDX_SPACE = r"[ \t\n\r\f\v]+"
+IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*\+?$")
+
+
+def license_tokens(license):
+    """The tokens of a license expression in order: identifiers, operator words and single parentheses. Every check
+    below reads these same tokens, so a term the duty check sees is the term the admissibility check sees."""
+    return [token for token in re.split(SPDX_SPACE + r"|([()])", license) if token]
+
+
+def identifiers(tokens):
+    """The tokens that name a license or an exception: everything but parentheses and operator words in any case."""
+    return [token for token in tokens if token not in ("(", ")") and token.upper() not in OPERATORS]
 
 
 def malformed(license):
-    """True when the expression holds an SPDX operator word in any case but upper."""
-    return any(word.upper() in OPERATORS and word not in OPERATORS for word in re.split(r"[\s()]+", license))
+    """True when the expression holds an SPDX operator word in any case but upper, or a token that is not a valid
+    identifier (a stray character, or a Unicode space that is not SPDX white space)."""
+    tokens = license_tokens(license)
+    return (any(token.upper() in OPERATORS and token not in OPERATORS for token in tokens)
+            or not all(IDENTIFIER.match(token) for token in identifiers(tokens)))
 
 
 # The only exception clause that lets a GPL term be named: the Bison parser skeleton's, which lets the generated
@@ -203,26 +230,26 @@ GPL_OUTPUT_EXCEPTIONS = frozenset({"BISON-EXCEPTION-2.2"})
 
 
 def exception_admissible(license):
-    """No exception may name AGPL, or a GPL term unless its WITH clause is one of GPL_OUTPUT_EXCEPTIONS."""
-    for term in re.split(r"(?i)\s+(?:OR|AND)\s+", license.strip()):
-        term = term.strip("() ").upper()
-        if "AGPL" in term:
+    """No exception may name AGPL, or a GPL term unless the next tokens are WITH and one of GPL_OUTPUT_EXCEPTIONS."""
+    tokens = [token.upper() for token in license_tokens(license)]
+    for index, token in enumerate(tokens):
+        if "AGPL" in token:
             return False
-        if term.startswith("GPL-"):
-            parts = term.split(" WITH ")
-            if len(parts) != 2 or parts[1].strip() not in GPL_OUTPUT_EXCEPTIONS:
+        if token.startswith("GPL-"):
+            clause = tokens[index + 1:index + 3]
+            if len(clause) != 2 or clause[0] != "WITH" or clause[1] not in GPL_OUTPUT_EXCEPTIONS:
                 return False
     return True
 
 
 def required_duties(license):
-    """The duty codes an exception for license must list, by license family, for every term of the expression: an
-    LGPL term needs the license text, the unchanged source and the relink steps; an MPL term the license text and the
-    file changes; a GPL term (admissible only with the Bison exception) the license text and the unchanged source;
-    any other term the license text."""
+    """The duty codes an exception for license must list, by license family, for every identifier in the expression:
+    an LGPL term needs the license text, the unchanged source and the relink steps; an MPL term the license text and
+    the file changes; a GPL term (admissible only with the Bison exception) the license text and the unchanged
+    source; any other term the license text."""
     needed = {"ship-license-text"}
-    for term in re.split(r"(?i)\s+(?:OR|AND)\s+", license.strip()):
-        term = term.strip("() ").upper()
+    for term in identifiers(license_tokens(license)):
+        term = term.upper()
         if term.startswith("LGPL"):
             needed |= {"link-unchanged-source", "publish-relink-steps"}
         elif term.startswith("MPL-"):
@@ -266,14 +293,21 @@ def check_surface(surface, exceptions, allow, findings):
 
 
 def allowed(license, allow):
-    """An SPDX id, or ids joined by OR (one must pass) or AND (all must pass). Any LGPL or GPL never passes."""
-    expression = license.strip()
-    if "(" in expression or ")" in expression or "WITH" in expression.split():
+    """An SPDX id, or ids joined by OR (one must pass) or AND (all must pass). Any LGPL or GPL never passes, and
+    neither does an expression with parentheses, WITH, or an operator out of place."""
+    tokens = license_tokens(license)
+    if not tokens or any(token in ("(", ")", "WITH") or "GPL" in token.upper() for token in tokens):
         return False
-    if any("GPL" in word.upper() for word in expression.split()):
-        return False
-    alternatives = [part.split(" AND ") for part in expression.split(" OR ")]
-    return any(all(item.strip() in allow for item in group) for group in alternatives)
+    alternatives = [[]]
+    for token in tokens:
+        if token == "OR":
+            alternatives.append([])
+        else:
+            alternatives[-1].append(token)
+    for group in alternatives:  # each alternative reads id AND id AND ... id, with nothing missing
+        if len(group) % 2 == 0 or any(token != "AND" for token in group[1::2]) or "AND" in group[0::2]:
+            return False
+    return any(all(item in allow for item in group[0::2]) for group in alternatives)
 
 
 def lock_line(lock_text, name, version):
@@ -306,15 +340,77 @@ def check_rust(rr, repo, names, deny_text, findings):
         check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings)
 
 
-def run_tool(argv, cwd, what):
-    """A cargo subcommand's completed run, under its time limit; one that cannot start or finish is broken."""
+def end_group(proc):
+    """Kill every process in the run's own process group, a child still holding the pipes included."""
     try:
-        return subprocess.run(argv, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL,
-                              timeout=CARGO_TOOL_SECONDS)
-    except subprocess.TimeoutExpired:
-        raise Broken(f"{what} did not finish in {CARGO_TOOL_SECONDS} seconds")
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_tool(argv, cwd, what):
+    """A cargo subcommand's completed run, in its own process group, with at most CARGO_OUTPUT_BYTES of stdout and
+    stderr together. A run that cannot start, passes its time limit or writes past the cap is killed with its whole
+    group and is broken."""
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                cwd=cwd, start_new_session=True)
     except OSError as error:
         raise Broken(f"{what} cannot run: {error.strerror}")
+    kept, lock, over, failed = {"out": bytearray(), "err": bytearray()}, threading.Lock(), threading.Event(), []
+
+    def drain(stream, key):
+        try:
+            while not over.is_set():
+                chunk = stream.read1(65536)
+                if not chunk:
+                    return
+                with lock:
+                    if len(kept["out"]) + len(kept["err"]) + len(chunk) > CARGO_OUTPUT_BYTES:
+                        over.set()  # stop reading; the main thread ends the group
+                        return
+                    kept[key] += chunk
+        except Exception as error:  # a reader that dies would lose output: the run is broken, never judged
+            failed.append(type(error).__name__)
+            over.set()
+
+    threads = [threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True),
+               threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + CARGO_TOOL_SECONDS
+    try:
+        while proc.poll() is None:
+            if over.is_set() or time.monotonic() > deadline:
+                end_group(proc)
+                proc.wait()
+                if failed:
+                    raise Broken(f"reading {what} output failed: {failed[0]}")
+                if over.is_set():
+                    raise Broken(f"{what} wrote more than {CARGO_OUTPUT_BYTES} bytes of output")
+                raise Broken(f"{what} did not finish in {CARGO_TOOL_SECONDS} seconds")
+            over.wait(0.05)
+        for thread in threads:
+            thread.join(timeout=10)
+        if over.is_set() or any(thread.is_alive() for thread in threads):
+            end_group(proc)  # the leader is reaped, so its group id stays valid only while a member lives
+            for thread in threads:
+                thread.join(timeout=10)
+        if failed:
+            raise Broken(f"reading {what} output failed: {failed[0]}")
+        if over.is_set():
+            raise Broken(f"{what} wrote more than {CARGO_OUTPUT_BYTES} bytes of output")
+        if any(thread.is_alive() for thread in threads):
+            raise Broken(f"{what} left a process holding its output open")
+    finally:
+        for stream, thread in zip((proc.stdout, proc.stderr), threads):
+            if not thread.is_alive():  # closing a stream a reader still blocks on could wait on that reader
+                stream.close()
+
+    def text(key):
+        return bytes(kept[key]).decode("utf-8", errors="replace")
+
+    return subprocess.CompletedProcess(argv, proc.returncode, text("out"), text("err"))
 
 
 def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):

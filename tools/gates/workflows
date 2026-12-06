@@ -36,7 +36,8 @@ Checks every tracked file in .github/workflows/ (.yml or .yaml) and every tracke
     tree: the tracked workflows, the tracked local action files and the tracked .github/actionlint.yaml (or .yml),
     else an empty config, are copied into a fresh temporary folder laid out the same way, and actionlint runs
     there on their tree paths. So an untracked config or file in the checkout is never seen, a tracked config's
-    paths: globs match however the tree was reached, and every finding names a tree path.
+    paths: globs match however the tree was reached, and every finding names a tree path. actionlint is found on
+    PATH and made absolute against the caller's working folder first, so a relative PATH entry still finds it there.
 
 --tables-from <ref> reads workflows.toml from tools/gates/ at that commit of the repository, so in CI a pull
 request cannot drop its own key name. Files are listed and read through the repo-rules reader, with its caps:
@@ -508,6 +509,9 @@ def main(argv):
         tool = shutil.which("actionlint")
         if not tool:
             return broken(f"actionlint is not installed; install actionlint {ACTIONLINT}. This gate never passes without it.")
+        # A relative PATH entry gives a relative path, which would not resolve once the lint runs from the staged
+        # folder; anchor it to the working folder the gate was started in, for the probe and the run alike.
+        tool = os.path.abspath(tool)
         try:
             version = subprocess.run([tool, "-version"], capture_output=True, text=True,
                                      timeout=VERSION_TIMEOUT).stdout.split()
