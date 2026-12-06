@@ -7,7 +7,11 @@ Usage: deps [--tables-from <ref>] <repo>
   - vulnerable-dependency: cargo-audit on every tracked Cargo.lock (a second workspace too, each with the Cargo.toml
     beside it; a lock with none is broken). SHELLBORNE_ADVISORY_DB names a local advisory
     database (used by tests, so they never depend on the network); otherwise the current RustSec
-    database is fetched.
+    database is fetched. Each cargo-audit and cargo-deny run has its own process group, 900 seconds and 8 MiB of
+    output. However a run ends, its whole group is killed before its leader is reaped, so nothing it started in
+    that group outlives it, even with its output sent elsewhere. A run past either limit, or one interrupted by
+    SIGINT, SIGTERM or SIGHUP (then the gate stops), is broken. A process that leaves the group, into a group or
+    session of its own, is out of the gate's reach, and so is the whole group if the gate itself is SIGKILLed.
   - license / banned-source: cargo-deny with this folder's deny.toml, never a config from the tree. A license
     refusal names the crate's name line in Cargo.lock.
   - license, for everything cargo-deny does not see, judged against the same allow-list in deny.toml and the
@@ -26,11 +30,31 @@ Usage: deps [--tables-from <ref>] <repo>
       * every tracked font file must sit in a vendored folder from the table, and every tracked file under
         third_party/ must sit in one too, except a PIN.toml, which is a pin record.
       * every [[surface-package]] (a package the Stage 1 surface library links, for development builds only) must
-        have an allowed license, or an [[exception]] naming it by exact name and license, with its duty; an
+        have an allowed license, or an [[exception]] naming it by exact name and license, with its duties; an
         exception covers that one package in that library and nothing else, one naming no listed surface
         package is refused, and none may name AGPL, or a GPL other than one
         carrying the Bison parser exception.
+      * an exception's duties are a non-empty list of codes from DUTIES: ship-license-text,
+        link-unchanged-source, publish-relink-steps and publish-file-changes. A list that is not one of strings,
+        is empty or holds an unknown code, or the old free-text duty key, is broken like any malformed entry. Each
+        exception must list every code its license family needs, or it is refused, naming the codes it lacks:
+        any LGPL term needs ship-license-text, link-unchanged-source and publish-relink-steps; any MPL term needs
+        ship-license-text and publish-file-changes; a GPL term (only with the Bison exception) needs
+        ship-license-text and link-unchanged-source; anything else needs ship-license-text. The codes of every
+        term of an OR or AND expression are all needed.
     Every LGPL fails, whatever its kind and however it would be linked, except a surface package an exception names.
+    SPDX operators are upper case: a license expression anywhere above (a pin, a vendored folder, a surface package,
+    an exception) holding and, or or with in any other case is refused as malformed, because a lower-case operator
+    would join two terms into one unknown term and hide the duties of the second. Every check reads an expression
+    through one tokenizer, which splits on ASCII white space (a space, tab, newline or carriage return, in any run)
+    and around each parenthesis, so a WITH joined by tabs reads like one joined by spaces. Any other character, a non-breaking space included, stays in
+    its token, and a token that is not a valid identifier makes the expression malformed too. The tokens are then
+    parsed whole (OR binds loosest, then AND, then WITH, which joins one license to one exception) before any
+    admissibility or duty check, and an expression that does not parse is malformed: an operator missing an
+    operand, a doubled, leading or trailing operator, a WITH without an identifier on each side, or parentheses
+    that are empty, unbalanced or nested more than 16 deep. A family is read from anywhere in an identifier, so
+    LicenseRef-LGPL-2.1 needs the LGPL duties and a GPL spelled without the GPL- prefix still needs the Bison
+    exception.
   - unpinned-package: a Package.resolved pin without an exact 40-hex revision, or pinned to a branch.
 
 --tables-from <ref> reads deny.toml and licenses.toml from tools/gates/ at that commit of the repository with
@@ -47,18 +71,29 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 READER = HERE / "repo-rules"
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 MAX_TABLE_BYTES = 256 * 1024
+CARGO_TOOL_SECONDS = 900  # each cargo-audit or cargo-deny run; one that runs longer breaks the gate
+CARGO_OUTPUT_BYTES = 8 * 1024 * 1024  # stdout and stderr of one cargo run together; more breaks the gate
+REAP_SECONDS = 10  # a cargo run whose group was killed must be reaped within this, or the gate is broken
+READER_SECONDS = 10  # the output readers, together, after the group is killed
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # end a cargo run with its group, then break
 FONT_SUFFIXES = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2")  # .ttc and .otc are collections
 OFL = "OFL-1.1"
 PIN_KINDS = {"swiftpm", "zig", "ghostty"}
+# What an [[exception]] may promise, one code per duty: ship the license text with the build, link the package from
+# its unchanged source, publish the steps to relink against a changed copy, and publish any change to its files.
+DUTIES = frozenset({"ship-license-text", "link-unchanged-source", "publish-relink-steps", "publish-file-changes"})
 
 # What a license file must say for each declared license, matched without case and with runs of white space
 # folded to one space. A file must hold every phrase of its declared license.
@@ -159,45 +194,186 @@ def load_tables(repo, ref):
                 or not all(isinstance(value, str) and value for value in entry.values())):
             raise Broken("licenses.toml: each [[vendored]] needs exactly path, license and license-file")
     surface, exceptions = table.get("surface-package", []), table.get("exception", [])
-    for entries, keys, label in ((surface, {"name", "license"}, "[[surface-package]] needs exactly name and license"),
-                                 (exceptions, {"name", "license", "duty"},
-                                  "[[exception]] needs exactly name, license and duty")):
-        if not isinstance(entries, list) or not all(
-                isinstance(entry, dict) and set(entry) == keys
-                and all(isinstance(value, str) and value.strip() for value in entry.values()) for entry in entries):
-            raise Broken(f"licenses.toml: each {label}")
+    if not isinstance(surface, list) or not all(
+            isinstance(entry, dict) and set(entry) == {"name", "license"}
+            and all(isinstance(value, str) and value.strip() for value in entry.values()) for entry in surface):
+        raise Broken("licenses.toml: each [[surface-package]] needs exactly name and license")
+    if not isinstance(exceptions, list) or not all(
+            isinstance(entry, dict) and set(entry) == {"name", "license", "duties"}
+            and all(isinstance(entry[key], str) and entry[key].strip() for key in ("name", "license"))
+            and isinstance(entry["duties"], list) and entry["duties"]
+            and all(isinstance(code, str) and code in DUTIES for code in entry["duties"]) for entry in exceptions):
+        raise Broken("licenses.toml: each [[exception]] needs exactly name, license and duties, a non-empty list of "
+                     f"codes from: {', '.join(sorted(DUTIES))}")
     return allow, deny_text, pins, vendored, surface, exceptions
+
+
+OPERATORS = frozenset({"AND", "OR", "WITH"})
+MAX_NESTING = 16  # parentheses deeper than this make an expression malformed, so no table can exhaust the stack
+MALFORMED = ("malformed: an SPDX expression here is identifiers joined by the upper-case operators AND, OR and WITH, "
+             "every operator with an operand on both sides, WITH only between a license and its exception, and "
+             f"parentheses balanced, never empty and at most {MAX_NESTING} deep; an identifier is letters, digits, "
+             "'.', '-' and ':' with an optional final '+'")
+# The white space an SPDX expression may use between tokens: ASCII only. A non-breaking space or any other Unicode
+# space is not a separator, so it stays inside its token, and that token is not a valid identifier.
+SPDX_SPACE = r"[ \t\n\r\f\v]+"
+IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*\+?$")
+
+
+def license_tokens(license):
+    """The tokens of a license expression in order: identifiers, operator words and single parentheses. Every check
+    below reads these same tokens, so a term the duty check sees is the term the admissibility check sees."""
+    return [token for token in re.split(SPDX_SPACE + r"|([()])", license) if token]
+
+
+def license_terms(license):
+    """The (license, exception or None) pairs of an expression, in order, or None when it does not parse. The grammar,
+    read by recursive descent over license_tokens:
+
+        expression := term (OR term)*
+        term       := factor (AND factor)*
+        factor     := "(" expression ")" | identifier [WITH identifier]
+
+    Operators count only in upper case; an operator word in any other case is not an identifier either, so it fails
+    the parse. Every token must be used, so a stray closing parenthesis or a trailing operator fails too."""
+    tokens, position, found = license_tokens(license), 0, []
+
+    def peek():
+        return tokens[position] if position < len(tokens) else None
+
+    def advance():
+        nonlocal position
+        position += 1
+
+    def identifier():
+        token = peek()
+        if token is None or token in ("(", ")") or token.upper() in OPERATORS or not IDENTIFIER.match(token):
+            raise ValueError("an identifier was expected")
+        advance()
+        return token
+
+    def expression(depth):
+        term(depth)
+        while peek() == "OR":
+            advance()
+            term(depth)
+
+    def term(depth):
+        factor(depth)
+        while peek() == "AND":
+            advance()
+            factor(depth)
+
+    def factor(depth):
+        if peek() == "(":
+            if depth >= MAX_NESTING:
+                raise ValueError("nested too deep")
+            advance()
+            expression(depth + 1)
+            if peek() != ")":
+                raise ValueError("a parenthesis is not closed")
+            advance()
+            return
+        name = identifier()
+        exception = None
+        if peek() == "WITH":
+            advance()
+            exception = identifier()
+        found.append((name, exception))
+
+    try:
+        expression(0)
+    except ValueError:
+        return None
+    return found if position == len(tokens) else None
+
+
+def malformed(license):
+    """True when the expression does not parse (see license_terms): an operator word in any case but upper, a token
+    that is not a valid identifier (a stray character, or a Unicode space that is not SPDX white space), an operator
+    missing an operand, a WITH not between two identifiers, or parentheses that are empty, unbalanced or too deep."""
+    return license_terms(license) is None
 
 
 # The only exception clause that lets a GPL term be named: the Bison parser skeleton's, which lets the generated
 # parser be shipped under other terms. Any other GPL, with or without a WITH clause, stays refused.
 GPL_OUTPUT_EXCEPTIONS = frozenset({"BISON-EXCEPTION-2.2"})
+MPL_WORD = re.compile(r"(?<![A-Z])MPL")  # MPL-2.0 or LicenseRef-MPL-2.0, never the letters inside SimPL or Example
+
+
+def family(identifier):
+    """The license family an identifier belongs to, read from anywhere in it, so a prefix such as LicenseRef- never
+    hides one: agpl, lgpl, gpl (any other GPL spelling), mpl, or None."""
+    word = identifier.upper()
+    if "AGPL" in word:
+        return "agpl"
+    if "LGPL" in word:
+        return "lgpl"
+    if "GPL" in word:
+        return "gpl"
+    return "mpl" if MPL_WORD.search(word) else None
 
 
 def exception_admissible(license):
-    """No exception may name AGPL, or a GPL term unless its WITH clause is one of GPL_OUTPUT_EXCEPTIONS."""
-    for term in re.split(r"\s+(?:OR|AND)\s+", license.strip()):
-        term = term.strip("() ").upper()
-        if "AGPL" in term:
+    """An exception may name no AGPL term, and a GPL term only as `<GPL> WITH <one of GPL_OUTPUT_EXCEPTIONS>`. The
+    exception slot may not carry an AGPL or GPL identifier itself. An expression that does not parse is never
+    admissible."""
+    terms = license_terms(license)
+    if terms is None:
+        return False
+    for name, exception in terms:
+        if family(name) == "agpl" or (exception is not None and family(exception) in ("agpl", "gpl")):
             return False
-        if term.startswith("GPL-"):
-            parts = term.split(" WITH ")
-            if len(parts) != 2 or parts[1].strip() not in GPL_OUTPUT_EXCEPTIONS:
-                return False
+        if family(name) == "gpl" and (exception is None or exception.upper() not in GPL_OUTPUT_EXCEPTIONS):
+            return False
     return True
+
+
+def required_duties(license):
+    """The duty codes an exception for license must list, by license family, for every license and exception
+    identifier in the parsed expression: an LGPL term needs the license text, the unchanged source and the relink
+    steps; an MPL term the license text and the file changes; a GPL term (admissible only with the Bison exception)
+    the license text and the unchanged source; any other term the license text. Only called on an expression that
+    parses."""
+    needed = {"ship-license-text"}
+    for pair in license_terms(license) or []:
+        for identifier in pair:
+            kind = family(identifier) if identifier is not None else None
+            if kind == "lgpl":
+                needed |= {"link-unchanged-source", "publish-relink-steps"}
+            elif kind == "mpl":
+                needed |= {"publish-file-changes"}
+            elif kind == "gpl":
+                needed |= {"link-unchanged-source"}
+    return needed
 
 
 def check_surface(surface, exceptions, allow, findings):
     """A package the Stage 1 surface library links passes when its license is on the allow-list, or when an
     [[exception]] names it with exactly that license; an exception names one package in that library only and never
-    widens the allow-list. An exception that names no listed surface package is refused, so the list cannot go stale."""
+    widens the allow-list. An exception that names no listed surface package is refused, so the list cannot go stale,
+    and so is one that does not list every duty its license family needs."""
+    for kind, entries in (("surface package", surface), ("exception", exceptions)):
+        for entry in entries:
+            if malformed(entry["license"]):
+                findings.append(("license", f"licenses.toml {kind} {entry['name']} ({entry['license']} is "
+                                            f"{MALFORMED})"))
     for entry in exceptions:
+        if malformed(entry["license"]):
+            continue  # refused above: an expression that does not parse has no terms to admit or duties to need
         if not exception_admissible(entry["license"]):
             findings.append(("license", f"licenses.toml exception {entry['name']} ({entry['license']}: no exception "
                                         "may admit AGPL, or a GPL other than one with the Bison exception)"))
-    named = {(entry["name"], entry["license"]) for entry in exceptions if exception_admissible(entry["license"])}
+        lacking = required_duties(entry["license"]) - set(entry["duties"])
+        if lacking:
+            findings.append(("license", f"licenses.toml exception {entry['name']} ({entry['license']} needs the "
+                                        f"duties {', '.join(sorted(lacking))}, which it does not list)"))
+    named = {(entry["name"], entry["license"]) for entry in exceptions
+             if exception_admissible(entry["license"]) and not malformed(entry["license"])}
     listed = {(entry["name"], entry["license"]) for entry in surface}
     for entry in surface:
+        if malformed(entry["license"]):
+            continue  # refused above as malformed
         if not allowed(entry["license"], allow) and (entry["name"], entry["license"]) not in named:
             findings.append(("license", f"licenses.toml surface package {entry['name']} ({entry['license']} is not on "
                                         "the allow-list and no exception names it)"))
@@ -208,14 +384,21 @@ def check_surface(surface, exceptions, allow, findings):
 
 
 def allowed(license, allow):
-    """An SPDX id, or ids joined by OR (one must pass) or AND (all must pass). Any LGPL or GPL never passes."""
-    expression = license.strip()
-    if "(" in expression or ")" in expression or "WITH" in expression.split():
+    """An SPDX id, or ids joined by OR (one must pass) or AND (all must pass). Any LGPL or GPL never passes, and
+    neither does an expression with parentheses, WITH, or an operator out of place."""
+    tokens = license_tokens(license)
+    if not tokens or any(token in ("(", ")", "WITH") or "GPL" in token.upper() for token in tokens):
         return False
-    if any("GPL" in word.upper() for word in expression.split()):
-        return False
-    alternatives = [part.split(" AND ") for part in expression.split(" OR ")]
-    return any(all(item.strip() in allow for item in group) for group in alternatives)
+    alternatives = [[]]
+    for token in tokens:
+        if token == "OR":
+            alternatives.append([])
+        else:
+            alternatives[-1].append(token)
+    for group in alternatives:  # each alternative reads id AND id AND ... id, with nothing missing
+        if len(group) % 2 == 0 or any(token != "AND" for token in group[1::2]) or "AND" in group[0::2]:
+            return False
+    return any(all(item in allow for item in group[0::2]) for group in alternatives)
 
 
 def lock_line(lock_text, name, version):
@@ -248,6 +431,135 @@ def check_rust(rr, repo, names, deny_text, findings):
         check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings)
 
 
+def end_group(group):
+    """SIGKILL every process in a run's own process group. Called only while the leader is still unreaped, so no new
+    process can have been given its id. macOS answers EPERM when the leader is already a zombie, after it has
+    signaled the live members, so that answer is not a failure."""
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def leader_exited(pid):
+    """True once the run's leader has exited. WNOWAIT leaves it a zombie, so its id stays reserved until the gate has
+    ended the group and reaps it. Raises ChildProcessError when something else already reaped it."""
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+
+
+def interrupted(what, caught):
+    return f"interrupted by {signal.Signals(caught[0]).name} while {what} ran; its process group was ended"
+
+
+def run_tool(argv, cwd, what):
+    """A cargo subcommand's completed run (see supervise). For the length of the run SIGINT, SIGTERM and SIGHUP are
+    only noted, so the run's group is ended before the gate stops, and the gate then reports broken; a signal the
+    caller left ignored (nohup) stays ignored. An ignored SIGCHLD, which would reap the run behind the gate's back and
+    let its group id be reused, is reset to the default for the run."""
+    caught, previous = [], {}
+
+    def note(number, frame):
+        if not caught:  # one slot: later signals during shutdown are already answered by the first
+            caught.append(number)  # nothing else here: supervise polls this list, ends the group and cleans up
+
+    try:
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+            previous[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        for number in INTERRUPTS:
+            if signal.getsignal(number) != signal.SIG_IGN:
+                previous[number] = signal.signal(number, note)
+        result = supervise(argv, cwd, what, caught)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+    if caught:  # a signal noted after the run's own last check
+        raise Broken(interrupted(what, caught))
+    return result
+
+
+def supervise(argv, cwd, what, caught):
+    """A cargo subcommand's completed run, in its own process group, with at most CARGO_OUTPUT_BYTES of stdout and
+    stderr together. However the run ends (the leader exits, the output cap, the time limit, or a signal noted in
+    caught) the whole group is killed before the leader is reaped, so a descendant that sent its output elsewhere
+    dies with it; the reap and the output readers then get a bounded wait. A run that cannot start, passes its time
+    limit, writes past the cap or is interrupted is broken. A process that moved to a group or session of its own is
+    beyond reach here."""
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                cwd=cwd, start_new_session=True)
+    except OSError as error:
+        raise Broken(f"{what} cannot run: {error.strerror}")
+    kept, lock, over, failed = {"out": bytearray(), "err": bytearray()}, threading.Lock(), threading.Event(), []
+
+    def drain(stream, key):
+        try:
+            while not over.is_set():
+                chunk = stream.read1(65536)
+                if not chunk:
+                    return
+                with lock:
+                    if len(kept["out"]) + len(kept["err"]) + len(chunk) > CARGO_OUTPUT_BYTES:
+                        over.set()  # stop reading; the main thread ends the group
+                        return
+                    kept[key] += chunk
+        except Exception as error:  # a reader that dies would lose output: the run is broken, never judged
+            failed.append(type(error).__name__)
+            over.set()
+
+    threads = [threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True),
+               threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True)]
+    started, late, lost, reaped = [], False, False, False
+    deadline = time.monotonic() + CARGO_TOOL_SECONDS
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+        # The leader is never reaped in this loop (no poll or wait), so its pid, which is the group id, cannot be
+        # reused before the group is killed below.
+        while not caught and not over.is_set() and not leader_exited(proc.pid):
+            if time.monotonic() > deadline:
+                late = True
+                break
+            over.wait(0.05)
+        if not late and not caught and not over.is_set() and time.monotonic() > deadline:
+            late = True  # the exit was first seen past the deadline: a late answer is not accepted
+    except ChildProcessError:
+        lost = True  # reaped by something outside this function: the id may be reused, so it is never signaled
+    finally:
+        if not lost:
+            end_group(proc.pid)
+        try:
+            proc.wait(timeout=REAP_SECONDS)
+            reaped = True
+        except subprocess.TimeoutExpired:
+            pass
+        joined_by = time.monotonic() + READER_SECONDS
+        for thread in started:
+            thread.join(timeout=max(0.0, joined_by - time.monotonic()))
+        for stream, thread in zip((proc.stdout, proc.stderr), threads):
+            if not thread.is_alive():  # closing a stream a reader still blocks on could wait on that reader
+                stream.close()
+    if caught:
+        raise Broken(interrupted(what, caught))
+    if lost:
+        raise Broken(f"{what} was reaped outside the gate, so its exit status cannot be trusted")
+    if not reaped:
+        raise Broken(f"{what} was still running {REAP_SECONDS} seconds after its process group was killed")
+    if failed:
+        raise Broken(f"reading {what} output failed: {failed[0]}")
+    if over.is_set():
+        raise Broken(f"{what} wrote more than {CARGO_OUTPUT_BYTES} bytes of output")
+    if late:
+        raise Broken(f"{what} did not finish in {CARGO_TOOL_SECONDS} seconds")
+    if any(thread.is_alive() for thread in threads):
+        raise Broken(f"{what} left a process outside its group holding its output open")
+
+    def text(key):
+        return bytes(kept[key]).decode("utf-8", errors="replace")
+
+    return subprocess.CompletedProcess(argv, proc.returncode, text("out"), text("err"))
+
+
 def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):
     lock = repo / lock_rel
     lock_text = rr.read_source(repo, lock_rel)
@@ -255,7 +567,7 @@ def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):
     db = os.environ.get("SHELLBORNE_ADVISORY_DB")
     if db:
         audit += ["--db", db, "--no-fetch"]
-    result = subprocess.run(audit, capture_output=True, text=True, cwd=repo)
+    result = run_tool(audit, repo, "cargo audit")
     try:
         report = json.loads(result.stdout)
     except ValueError:
@@ -274,7 +586,7 @@ def check_lock(rr, repo, cargo, lock_rel, manifest_rel, deny_text, findings):
         for checks, kind in ((["licenses"], "license"), (["bans", "sources"], "banned-source")):
             deny = [cargo, "deny", "--format", "json", "--manifest-path", str(repo / manifest_rel),
                     "--config", str(config), "--offline", "check", *checks]
-            result = subprocess.run(deny, capture_output=True, text=True, cwd=repo)
+            result = run_tool(deny, repo, "cargo deny")
             errors = []
             for line in result.stderr.splitlines():
                 try:
@@ -310,6 +622,8 @@ def judge_pin(kind, name, revision, where, pins, allow, findings):
     listed = [entry for entry in pins if (entry["kind"], entry["name"], entry["revision"]) == (kind, name, revision)]
     if not listed:
         findings.append(("license", f"{where} (a {kind} pin licenses.toml does not list at this revision)"))
+    elif any(malformed(entry["license"]) for entry in listed):
+        findings.append(("license", f"{where} (a {kind} pin whose declared license is {MALFORMED})"))
     elif not all(allowed(entry["license"], allow) for entry in listed):
         findings.append(("license", f"{where} (a {kind} pin whose declared license is not on the allow-list)"))
 
@@ -462,6 +776,10 @@ def check_vendored(rr, repo, names, vendored, allow, findings):
         inside = [name for name in names if under(name, folder)]
         if not inside:
             continue  # nothing is vendored there in this tree, so there is nothing to judge
+        if malformed(license):
+            findings.append(("license", f"{rr.shown(folder)} (a vendored folder whose declared license is "
+                                        f"{MALFORMED})"))
+            continue
         if license != OFL and not allowed(license, allow):
             findings.append(("license", f"{rr.shown(folder)} (a vendored folder whose declared license is not on "
                                         "the allow-list)"))
@@ -515,6 +833,12 @@ def main(argv):
         check_surface(surface, exceptions, allow, findings)
     except (Broken, rr.Broken) as error:
         print(f"deps: broken: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:  # SIGINT outside a cargo run, where no process of the gate's is left running
+        print("deps: broken: interrupted", file=sys.stderr)
+        return 2
+    except Exception as error:  # an unexpected error is a broken check, reported by its type only, never a traceback
+        print(f"deps: broken: unexpected error: {type(error).__name__}", file=sys.stderr)
         return 2
     for kind, where in findings[:1000]:
         print(f"deps: refused {kind} {where}", file=sys.stderr)
