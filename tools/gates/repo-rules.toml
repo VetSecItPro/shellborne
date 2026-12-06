@@ -93,8 +93,8 @@ allowed = []
 control = '#include "network_impl"'
 
 [[rule]]
-id = "x86-without-reason"
-enforces = "no x86-specific code path without a stated correctness reason"
+id = "x86-code-path"
+enforces = "no x86-specific code path at all: Shellborne builds for Apple silicon (arm64) only"
 suffixes = [".swift", ".rs", ".c", ".h", ".m", ".mm", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".inc", ".def", ".inl", ".ipp", ".tpp", ".pch", ".cppm", ".ixx", ".i", ".ii"]
 patterns = ['target_arch\s*=\s*"x86(?:_64)?"', '\barch\(\s*(?:x86_64|i386)\s*\)', '__(?:x86_64|i386|amd64)__',
             '\bstd\s*::\s*arch\s*::\s*x86', '<(?:imm|xmm|emm|pmm|tmm|smm|nmm|wmm|amm|x86|ia32|cpuid)intrin\.h>|<cpuid\.h>',
@@ -102,7 +102,6 @@ patterns = ['target_arch\s*=\s*"x86(?:_64)?"', '\barch\(\s*(?:x86_64|i386)\s*\)'
             '\bTARGET_CPU_X86(?:_64)?\b', '\b_M_(?:X64|IX86|AMD64)\b', '\bCPU_TYPE_(?:X86_64|X86|I386)\b',
             '\bNSBundleExecutableArchitectureX86_64\b']
 allowed = []
-reason = "x86-only:"
 control = '#[cfg(target_arch = "x86_64")]'
 
 [[rule]]
